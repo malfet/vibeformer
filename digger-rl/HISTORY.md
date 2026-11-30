@@ -1131,7 +1131,7 @@ on 40 sampled (seed 99) / 30 greedy (seed 5) games.
 |---|---|---:|---:|---:|---:|---:|
 | GRPO from random init | 128-step groups, no critic | ~200 at 6M, stopped | - | 140-190 | 0 | - |
 | `px128_ppo_scratch1` -> `checkpoints/digger_px128_scratch_f4.pt` | 4 frames, gamma 0.99 | 4885 | 5499 | 267 / 289 | 8/40 / 14/30 | 13/120 |
-| `px128_ppo_scratch_mem8` -> `checkpoints/digger_px128_scratch_f8.pt` | 8 frames at 0,1,2,3,6,10,16,24 | 5237 | 5341 | 291 / 321 | 11/40 / 7/30 | 16/120 |
+| `px128_ppo_scratch_mem8` (published as `scratch_f8` until Lesson 35) | 8 frames at 0,1,2,3,6,10,16,24 | 5237 | 5341 | 291 / 321 | 11/40 / 7/30 | 16/120 |
 | `px128_ppo_scratch_g995` | 4 frames, `--gamma 0.995` | 4175 | 4323 | 396 / 414 | 3/40 / 2/30 | 1/120 |
 | grpoV2 (teacher pipeline) | - | 7308 | 7586 | 456 | - | - |
 
@@ -1175,6 +1175,42 @@ steps before the policy's own deaths.
   all die, the others mostly all survive 128 steps. The deaths that
   matter are decided 64-256 steps earlier (rewind probe, Lesson 33), out
   of reach of a 128-step window whatever the reward.
+
+### 35. Teacher-free PPO on fresh level starts gets within 5% of grpoV2 (2026-11-24/30)
+
+From `px128_ppo_scratch_mem8` (Lesson 33), PPO continues with some lives
+started at `data/save/levels_fresh`: the 40 fresh level starts (4 per
+level, 1-10) of `data/save/levels`, without its mid-level states, which
+an old teacher played. Same score reward, gamma 0.99, 8 frames.
+
+| Run | Change | Sampled | Greedy | Life (s / g) |
+|---|---|---:|---:|---:|
+| `px128_ppo_scratch_mem8` | (start) | 5237 | 5341 | 291 / 321 |
+| `px128_scratch_f8_lv` | +20M, start-prob 0.5, lr 1.5e-4, ent 0.005 | 4946 | 5235 | 295 / 305 |
+| **`px128_scratch_f8_lv2`** -> `checkpoints/digger_px128_scratch_f8.pt` | +20M, start-prob 0.3, ent 0.003 -> 0.002 | **6872 ±168** | **7245 ±173** | 340 / 355 |
+| grpoV2 | teacher pipeline + 3 GRPO rounds | 7308 | 7586 | 456 |
+
+(lv / mem8 on 40 sampled / 30 greedy games; lv2 on 100 / 70, seeds 99+7
+and 5+11. On the same 40 sampled games lv2 7123, grpoV2 7097; on the
+same 30 greedy games 6793 vs 7781.)
+
+One life from each fresh level start, share of emeralds eaten:
+
+| Level | mem8 | lv | lv2 | grpoV2 |
+|---|---:|---:|---:|---:|
+| 1 | 90% | 70% | 82% | 93% |
+| 2 | 25% | 42% | 48% | 77% |
+| 3-10 | 4-22% | 25-39% | 29-40% | 41-61% |
+
+- **Level starts teach later levels without a teacher**: points per
+  life on levels 2-10 went up 3-8x in the first round.
+- The first round (half the lives on level starts, entropy rising to
+  ~0.9) cost level 1; the second (30%, lower entropy) got it back.
+- **It trades lives for points**: ~2x grpoV2's points per life on level
+  1 (3387 vs 1696, gold and kills), 100 steps shorter lives, 2/80 one-
+  life level-1 clears vs 65/80. With episodic life and no death penalty
+  a death only costs the discounted future (gamma 0.99), less than a
+  nearby bag of gold.
 
 ## Lessons ported from ../snake (2026-08-31)
 
