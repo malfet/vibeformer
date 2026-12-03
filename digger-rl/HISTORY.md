@@ -1212,6 +1212,29 @@ One life from each fresh level start, share of emeralds eaten:
   a death only costs the discounted future (gamma 0.99), less than a
   nearby bag of gold.
 
+### 36. Neither GRPO near-death starts nor a PPO death penalty lengthen scratch_f8's lives (2026-12-01/02)
+
+Same 40 sampled (seed 99) / 30 greedy (seed 5) games:
+
+| Run | Sampled | Greedy | Life (s / g) |
+|---|---:|---:|---:|
+| `scratch_f8` (start) | 7123 | 6793 | 349 / 334 |
+| `px128_scratch_grpo1` it100 (grpoV2 recipe: hard 6-16, death 10 + 15 x time, bootstrap 1.0 from its own PPO critic, fresh level starts) | 6624 | 7268 | 336 / 356 |
+| same, it200 | 6693 | 7064 | 342 / 348 |
+| `px128_scratch_dp1` 5M (PPO, `--death-penalty 250`, i.e. -5 per death) | 4351 | - | 271 / - |
+| same, 10M | 5908 | 6323 | 343 / 349 |
+
+- GRPO: 19/20 groups carry signal (more than grpoV2, the policy is less
+  sure), the score moves within noise, lives do not change.
+- Death penalty: no hiding (unlike `px128_ppo1`), but the critic,
+  trained without it, now misses every death by -5; the resulting large
+  advantages first wreck the policy (lives *shorter*, 18/40 L1 fails),
+  then it recovers to below the start. Lives end where they began.
+- Together with Lessons 33-34: changing the price of death does not
+  help; only a longer horizon (gamma 0.995) did. The fatal choices come
+  64-256 steps before the death, and none of these methods compares
+  alternatives that far back.
+
 ## Lessons ported from ../snake (2026-08-31)
 
 The snake project ran the same recipe on a much cheaper simulator and

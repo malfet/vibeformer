@@ -502,3 +502,5 @@ Yeah, do it. Also, I have to say that f8 and f4 behave very different and I kind
 Sure, commit, but may be follow it by the commit that deletes the code. It's nice to preserve this in history, but I don't want top level repo to be too bloated. And can you take one of from-scratch checkpoints and continue training it (or may be GRPO) from varied levels, but still without a teacher
 Yes, do it
 Yes, I would just replace v1 as v2 as it's better in all the aspects. I really like some of the behaviors model exhibited, the only problem is it values points far more then death, but I wonder if one can remedy it with a value function? But indeed may be starting with grpo of near death scenarios is a good idea
+Sure, let's give it a try, or I'm kind of curious if PPO replays a few scenarious from the same location and picks the best one?
+Sure, you can add experiments to history, but I feel like 1 is more promising than massaging parameters
