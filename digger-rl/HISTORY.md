@@ -1237,7 +1237,7 @@ Same 40 sampled (seed 99) / 30 greedy (seed 5) games:
 
 ### 37. Vine branches (replays from pre-death states) do not lengthen lives either (2026-12-02/03)
 
-`tools/vine.py` (code in the commit before its removal): 4 CPU workers
+`tools/vine.py` (code in 2340c50, removed after): 4 CPU workers
 play the current policy. At each death one restores the snapshot 64-256
 steps earlier and plays 6 sampled continuations of up to 256 steps,
 each worth its undiscounted points plus V(s_H) if still alive. The
