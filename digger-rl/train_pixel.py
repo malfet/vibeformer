@@ -373,6 +373,15 @@ class Config:
     archive_prob: float = 0.0         # P(a reset restores + perturbs one)
     archive_size: int = 200           # snapshots kept per env worker
     archive_perturb: int = 10         # up to N random actions after restore
+    vine_workers: int = 0             # tools/vine.py branch workers (0 = off)
+    vine_branches: int = 6            # continuations per branch point
+    vine_horizon: int = 256           # agent steps per branch
+    vine_window: int = 24             # first steps of each branch trained
+    vine_back: tuple = (64, 256)      # branch point, steps before a death
+    vine_coef: float = 1.0            # weight of the vine policy loss
+    vine_gamma: float = 1.0           # discount inside a branch (1 = points to the end of the life)
+    vine_max: int = 4                 # newest groups used per update
+    vine_sync: int = 5                # push weights every N updates
     color: bool = True                # RGB by default (3*frame_stack channels); --no-color falls back to grayscale
     encoder_width: int = 1            # NatureCNN width multiplier; 2 = ~4x params
     arch: str = "nature"              # nature | impala (encoder)
@@ -991,6 +1000,22 @@ def parse_args() -> Config:
                    default=Config.archive_perturb,
                    help="random actions played after an archive restore "
                         "(0..N, uniformly)")
+    p.add_argument("--vine-workers", type=int, default=Config.vine_workers,
+                   help="tools/vine.py: CPU workers that replay the policy's "
+                        "own states 64-256 steps before its deaths as "
+                        "--vine-branches sampled continuations (0 = off)")
+    p.add_argument("--vine-branches", type=int, default=Config.vine_branches)
+    p.add_argument("--vine-horizon", type=int, default=Config.vine_horizon)
+    p.add_argument("--vine-window", type=int, default=Config.vine_window)
+    p.add_argument("--vine-back", default="64,256",
+                   type=lambda v: tuple(map(int, v.split(","))))
+    p.add_argument("--vine-coef", type=float, default=Config.vine_coef)
+    p.add_argument("--vine-gamma", type=float, default=Config.vine_gamma,
+                   help="discount when comparing branches; 1.0 counts every "
+                        "point to the horizon plus V(s_H) if alive, so a "
+                        "death 200 steps on costs what it costs")
+    p.add_argument("--vine-max", type=int, default=Config.vine_max)
+    p.add_argument("--vine-sync", type=int, default=Config.vine_sync)
     p.add_argument("--start-prob", type=float, default=Config.start_prob,
                    help="probability an episode starts from a saved "
                         "level state instead of level 1")
@@ -1122,6 +1147,11 @@ def parse_args() -> Config:
         start_states=a.start_states, start_prob=a.start_prob,
         archive_every=a.archive_every, archive_prob=a.archive_prob,
         archive_size=a.archive_size, archive_perturb=a.archive_perturb,
+        vine_workers=a.vine_workers, vine_branches=a.vine_branches,
+        vine_horizon=a.vine_horizon, vine_window=a.vine_window,
+        vine_back=a.vine_back, vine_coef=a.vine_coef,
+        vine_gamma=a.vine_gamma, vine_max=a.vine_max,
+        vine_sync=a.vine_sync,
         color=a.color, encoder_width=a.encoder_width,
         arch=a.arch, aug_shift=a.aug_shift,
         separate_critic=a.separate_critic, load_agent=a.load_agent,
@@ -1206,6 +1236,24 @@ def main() -> None:
               f"(saved at step {ckpt.get('step', '?')})", flush=True)
 
     optim = Adam(agent.parameters(), lr=cfg.learning_rate, eps=1e-5)
+
+    vine = None
+    if cfg.vine_workers:
+        from tools.vine import VinePool, build_batch as vine_batch
+        vine_offs = stack_offsets(cfg.frame_stack, cfg.frame_offsets)
+        vine = VinePool(
+            dict(num_actions=DiggerEnv.NUM_ACTIONS, in_channels=in_ch,
+                 width=cfg.encoder_width, separate_critic=cfg.separate_critic,
+                 in_hw=(cfg.obs_size, cfg.obs_size), arch=cfg.arch),
+            dict(offs=vine_offs, gamma=cfg.vine_gamma,
+                 reward_scale=cfg.reward_scale, back=cfg.vine_back,
+                 horizon=cfg.vine_horizon, window=cfg.vine_window,
+                 branches=cfg.vine_branches, obs_size=cfg.obs_size,
+                 color=cfg.color, start_states=cfg.start_states,
+                 start_prob=cfg.start_prob),
+            cfg.vine_workers, cfg.seed)
+        vine.push(agent.state_dict())
+        vine_stats: collections.deque = collections.deque(maxlen=50)
 
     bc_data = None
     if cfg.bc_traces:
@@ -1486,6 +1534,27 @@ def main() -> None:
                 advantages[t] = lastgae
             returns = advantages + val_buf
 
+        # ---- vine groups that arrived since the last update ----
+        vX = None
+        if vine is not None:
+            vg = vine.drain()
+            for g in vg:
+                Rs = [b["R"] for b in g["branches"]]
+                vine_stats.append((float(np.std(Rs)),
+                                   float(np.mean([b["alive"] for b in g["branches"]])),
+                                   g["back"]))
+            vg = vg[-cfg.vine_max:]
+            if vg:
+                bx, ba, bl, badv, bs0, br0 = vine_batch(vg, vine_offs)
+                vX = torch.from_numpy(bx).to(device)          # uint8
+                vA = torch.from_numpy(ba).to(device)
+                vL = torch.from_numpy(bl).to(device)
+                vADV = torch.from_numpy(badv).to(device)
+                vS0 = torch.from_numpy(bs0).to(device).float().mul_(1 / 255)
+                vR0 = torch.from_numpy(br0).to(device)
+            n_vine_groups = len(vg)
+        vine_pg_s = []
+
         # ---- PPO update over flattened (N*B, ...) samples ----
         flat_logp = logp_buf.reshape(-1)
         flat_val = val_buf.reshape(-1)
@@ -1498,7 +1567,10 @@ def main() -> None:
         for epoch in range(cfg.update_epochs):
             np.random.shuffle(b_inds)
             mb_size = total // cfg.num_minibatches
-            for start in range(0, total, mb_size):
+            if vX is not None:
+                v_perm = torch.randperm(len(vA), device=device)
+                v_chunks = v_perm.chunk(cfg.num_minibatches)
+            for k_mb, start in enumerate(range(0, total, mb_size)):
                 mb = b_inds[start:start + mb_size]
                 with amp():
                     _, new_logp, entropy, new_val = agent.act(flat_obs[mb], flat_act[mb])
@@ -1525,6 +1597,21 @@ def main() -> None:
 
                     ent = entropy.mean()
                     loss = pg_loss - current_ent_coef * ent + cfg.vf_coef * v_loss
+                    if vX is not None and k_mb < len(v_chunks) \
+                            and update > cfg.value_warmup_updates:
+                        # vine: branches from one state, compared by return
+                        vi = v_chunks[k_mb]
+                        _, vlp, _, _ = agent.act(
+                            vX[vi].float().mul_(1 / 255), vA[vi])
+                        vr = (vlp.float() - vL[vi]).exp()
+                        vpg = torch.max(-vADV[vi] * vr, -vADV[vi] * torch.clamp(
+                            vr, 1 - cfg.clip_coef, 1 + cfg.clip_coef)).mean()
+                        loss = loss + cfg.vine_coef * vpg
+                        if cfg.vine_gamma == cfg.gamma:
+                            # same units as V: fit V(s_0) to the branch mean
+                            vv = agent.value(vS0).float()
+                            loss = loss + cfg.vf_coef * 0.5 * ((vv - vR0) ** 2).mean()
+                        vine_pg_s.append(float(vpg))
 
                     if update <= cfg.value_warmup_updates:
                         # Critic-only warmup (as in train_symbolic.py): fit V on
@@ -1597,6 +1684,12 @@ def main() -> None:
             print(f"     buf: ent_mean {ent_buf_mean:.2f}  ent_p10 {ent_buf_p10:.2f}  "
                   f"spread {spread_mean:5.2f}  top_a {top_act_idx}@{top_act_frac:.0%}",
                   flush=True)
+            if vine is not None and vine_stats:
+                vs = np.array(vine_stats)
+                print(f"     vine: groups {n_vine_groups}  R_std {vs[:, 0].mean():.2f}  "
+                      f"alive {vs[:, 1].mean():.2f}  back {vs[:, 2].mean():.0f}  "
+                      f"pg {np.mean(vine_pg_s) if vine_pg_s else 0:+.3f}",
+                      flush=True)
             if collapse_signals:
                 print(f"     ** collapse-warning: {' | '.join(collapse_signals)}",
                       flush=True)
@@ -1612,6 +1705,9 @@ def main() -> None:
                 print(f"{tag}  new best rolling game-score mean "
                       f"{best_score_mean:.0f} -> saved {best}", flush=True)
 
+        if vine is not None and update % cfg.vine_sync == 0:
+            vine.push(agent.state_dict())
+
         if cfg.save_every and update % cfg.save_every == 0:
             ckpt = ckpt_dir / f"ppo_digger_step{global_step:08d}.pt"
             torch.save({"agent": agent.state_dict(), "step": global_step,
@@ -1619,6 +1715,8 @@ def main() -> None:
             print(f"{tag}  saved {ckpt}", flush=True)
 
     vec.close()
+    if vine is not None:
+        vine.close()
     final = ckpt_dir / "ppo_digger_final.pt"
     torch.save({"agent": agent.state_dict(), "step": global_step,
                 "config": cfg.__dict__}, final)

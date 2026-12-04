@@ -1235,6 +1235,29 @@ Same 40 sampled (seed 99) / 30 greedy (seed 5) games:
   64-256 steps before the death, and none of these methods compares
   alternatives that far back.
 
+### 37. Vine branches (replays from pre-death states) do not lengthen lives either (2026-12-02/03)
+
+`tools/vine.py` (code in the commit before its removal): 4 CPU workers
+play the current policy. At each death one restores the snapshot 64-256
+steps earlier and plays 6 sampled continuations of up to 256 steps,
+each worth its undiscounted points plus V(s_H) if still alive. The
+first 24 steps of every branch get a clipped PG term with advantage
+(R - mean) / (std + 1), alongside ordinary PPO
+(`px128_scratch_vine1`, 10M frames from `scratch_f8`, fresh level
+starts 0.3). Same games as Lesson 36:
+
+| Run | Sampled | Greedy | Life (s / g) | L1 clean (s / g) |
+|---|---:|---:|---:|---:|
+| `scratch_f8` (start) | 7123 | 6793 | 349 / 334 | 2 / 0 |
+| vine1 5M | 5307 | - | 307 / - | 2 / - |
+| vine1 10M | 6516 | 7073 | 322 / 350 | 2 / 4 |
+
+- With gamma 0.99 the branch returns barely differ (std 1.5); undiscounted
+  they do (std ~6), but only ~15% of branches live the full 256 steps.
+- Workers deliver 1-3 groups per update: ~300 branch samples against
+  PPO's 4096, too little to steer the policy. Score within noise, lives
+  unchanged.
+
 ## Lessons ported from ../snake (2026-08-31)
 
 The snake project ran the same recipe on a much cheaper simulator and
