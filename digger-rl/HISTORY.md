@@ -1315,9 +1315,20 @@ on its own, survival term off for the first 30 updates).
 
 - The head fits (V ~ -0.7, loss 5e-4) and the policy does not collapse,
   but lives end where they began and the score is lower.
-- Every 10M continuation of `scratch_f8` (Lessons 36-39) dips at 5M and
-  recovers to ~345-step lives: no control run (plain PPO, same settings)
-  was made, so these may be a wash of re-tuning a settled policy.
+- Control, `px128_scratch_ctrl1` (plain PPO, same settings, nothing
+  added): 5195 / life 288 at 5M; 6242 sampled / 6977 greedy, life
+  316 / 353, L1 clean 2 / 2 at 10M. Re-tuning the settled policy alone
+  costs ~900 sampled points and dips at 5M. Against it, vine1, surv1
+  and the death penalty (Lesson 36) are all within noise; only the
+  survival bonus (Lesson 38) is truly worse. Continuing `scratch_f8`
+  for 10M cannot show an effect this small.
+- From random init (`px128_ppo_scratch_surv`, the `mem8` recipe of
+  Lesson 33 + `--surv-coef 0.5`, 20M): 1812 sampled / 1423 greedy,
+  life 292 / 296, L1 cleared 2/40 / 0/30. `mem8`: 5237 / 5341, life
+  291 / 321, L1 38/40 / 30/30. Same life length, a third of the score:
+  `mem8` learned to clear level 1 at 16-20M, the survival run never
+  did. The survival term buys caution, not skill; it trades against
+  the risky last emeralds instead of teaching how to dodge.
 
 ## Lessons ported from ../snake (2026-08-31)
 
