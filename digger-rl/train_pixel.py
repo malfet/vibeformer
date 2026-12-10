@@ -417,6 +417,17 @@ class Config:
     bc_anchor_final: float | None = None
     teacher_policy: str = ""              # "" | "smart" | "greedy" | "dodge"
     time_penalty: float = 0.0             # subtracted per agent step
+    # Survival critic: a second value head on the shared encoder whose
+    # only reward is -1 at each death, discounted by surv_gamma (0.998
+    # sees ~500 steps, longer than a life; the score critic's 0.99 sees
+    # ~100). The policy follows A_score/std + surv_coef * A_surv/std,
+    # each normalised on its own, so the score critic is left as is.
+    # surv_coef is 0 for the first surv_warmup updates while the head
+    # fits. 0 = off (requires --episodic-life).
+    surv_coef: float = 0.0
+    surv_gamma: float = 0.998
+    surv_vf: float = 5.0
+    surv_warmup: int = 30
     # BC warmup: before any PPO update, drive the env with the live
     # teacher's action for `warmup_steps` policy steps, recording
     # (pixel_obs, teacher_action) pairs. Then do `warmup_epochs` of
@@ -561,7 +572,8 @@ class Agent(nn.Module):
 
     def __init__(self, num_actions: int, in_channels: int = 4, width: int = 1,
                  separate_critic: bool = False,
-                 in_hw: tuple[int, int] = (84, 84), arch: str = "nature"):
+                 in_hw: tuple[int, int] = (84, 84), arch: str = "nature",
+                 survival: bool = False):
         super().__init__()
         c1, c2, c3, fc = 32 * width, 64 * width, 64 * width, 512 * width
         if arch.startswith("impala"):
@@ -588,6 +600,9 @@ class Agent(nn.Module):
             self.critic_encoder = self.encoder
         self.actor = layer_init(nn.Linear(fc, num_actions), std=0.01)
         self.critic = layer_init(nn.Linear(fc, 1), std=1.0)
+        if survival:
+            # second critic: discounted -1 at each death (--surv-coef)
+            self.surv = layer_init(nn.Linear(fc, 1), std=0.01)
 
     def encode(self, x: torch.Tensor) -> torch.Tensor:
         """Actor-side encoding. Use this for BC / DAGGER training so
@@ -1036,6 +1051,13 @@ def parse_args() -> Config:
                         "rollout step and use its action as the BC-anchor "
                         "label for that state (online DAGGER-style). "
                         "Requires num_envs=1.")
+    p.add_argument("--surv-coef", type=float, default=Config.surv_coef,
+                   help="weight of the survival critic's advantage (0 = "
+                        "off); see Config.surv_coef")
+    p.add_argument("--surv-gamma", type=float, default=Config.surv_gamma)
+    p.add_argument("--surv-vf", type=float, default=Config.surv_vf,
+                   help="loss weight of the survival critic")
+    p.add_argument("--surv-warmup", type=int, default=Config.surv_warmup)
     p.add_argument("--time-penalty", type=float, default=Config.time_penalty,
                    help="constant subtracted from reward every agent step; "
                         "pairs with --death-penalty to discourage stalling.")
@@ -1114,6 +1136,8 @@ def parse_args() -> Config:
         label_sets=tuple(a.label_sets), label_frac=a.label_frac,
         teacher_policy=a.teacher_policy,
         time_penalty=a.time_penalty,
+        surv_coef=a.surv_coef, surv_gamma=a.surv_gamma, surv_vf=a.surv_vf,
+        surv_warmup=a.surv_warmup,
         warmup_steps=a.warmup_steps,
         warmup_epochs=a.warmup_epochs,
         dagger_iters=a.dagger_iters,
@@ -1177,7 +1201,9 @@ def main() -> None:
                   width=cfg.encoder_width,
                   separate_critic=cfg.separate_critic,
                   in_hw=(cfg.obs_size, cfg.obs_size),
-                  arch=cfg.arch).to(device)
+                  arch=cfg.arch, survival=cfg.surv_coef > 0).to(device)
+    if cfg.surv_coef > 0:
+        assert cfg.episodic_life, "--surv-coef needs --episodic-life"
     n_params = sum(p.numel() for p in agent.parameters())
     print(f"{tag}agent: width={cfg.encoder_width}, in_ch={in_ch} "
           f"({'color' if cfg.color else 'gray'}), params={n_params:,}  "
@@ -1193,6 +1219,7 @@ def main() -> None:
         # A BC-only checkpoint trained without --separate-critic has no
         # critic_encoder.*; seed the critic's encoder with the (BC-trained)
         # actor encoder instead of leaving it at random init.
+        missing = [k for k in missing if not k.startswith("surv.")]
         ce_missing = [k for k in missing if k.startswith("critic_encoder.")]
         if ce_missing:
             if len(ce_missing) != len(missing):
@@ -1327,6 +1354,8 @@ def main() -> None:
     rew_buf = torch.zeros(N, B, device=device)
     done_buf = torch.zeros(N, B, device=device)
     val_buf = torch.zeros(N, B, device=device)
+    surv_rew_buf = torch.zeros(N, B, device=device)   # -1 at each death
+    surv_adv_std = None                               # running std of A_surv
     # Teacher's chosen action at each rollout state. Sentinel -1 means
     # "no label" (only happens if teacher is None; never indexed in
     # that case).
@@ -1404,6 +1433,8 @@ def main() -> None:
             if cfg.time_penalty > 0:
                 rewards = rewards - cfg.time_penalty
             rew_buf[step, sl] = torch.from_numpy(rewards).to(device)
+            surv_rew_buf[step, sl] = -torch.from_numpy(
+                dones.astype(np.float32)).to(device)
             ep_returns_per_env[sl] += rewards
             ep_lengths_per_env[sl] += cfg.frame_skip
 
@@ -1446,7 +1477,12 @@ def main() -> None:
         flat_obs = obs_buf.reshape(-1, *obs_buf.shape[2:])
         flat_act = act_buf.reshape(-1)
         with torch.no_grad():
-            buf_logits = agent.actor(agent.encode(flat_obs))
+            buf_z = agent.encode(flat_obs)
+            buf_logits = agent.actor(buf_z)
+            if cfg.surv_coef > 0:
+                sval_buf = agent.surv(buf_z).squeeze(-1).float().reshape(N, B)
+                next_sval = agent.surv(agent.encode(obs_t)).squeeze(-1).float()
+            del buf_z
             buf_log_probs = F.log_softmax(buf_logits, dim=-1)
             buf_probs = buf_log_probs.exp()
             buf_entropy = -(buf_probs * buf_log_probs).sum(-1)
@@ -1485,6 +1521,23 @@ def main() -> None:
                 lastgae = delta + cfg.gamma * cfg.gae_lambda * next_nonterminal * lastgae
                 advantages[t] = lastgae
             returns = advantages + val_buf
+            if cfg.surv_coef > 0:
+                s_adv = torch.zeros_like(rew_buf)
+                lastgae = torch.zeros(B, device=device)
+                for t in reversed(range(N)):
+                    if t == N - 1:
+                        nnt, nv = 1.0 - done_t, next_sval
+                    else:
+                        nnt, nv = 1.0 - done_buf[t + 1], sval_buf[t + 1]
+                    delta = surv_rew_buf[t] + cfg.surv_gamma * nv * nnt - sval_buf[t]
+                    lastgae = delta + cfg.surv_gamma * cfg.gae_lambda * nnt * lastgae
+                    s_adv[t] = lastgae
+                s_ret = (s_adv + sval_buf).reshape(-1)
+                sd_now = float(s_adv.std())
+                surv_adv_std = (sd_now if surv_adv_std is None
+                                else 0.95 * surv_adv_std + 0.05 * sd_now)
+                beta = cfg.surv_coef if update > cfg.surv_warmup else 0.0
+                flat_sadv = (s_adv - s_adv.mean()).reshape(-1) / (surv_adv_std + 1e-8)
 
         # ---- PPO update over flattened (N*B, ...) samples ----
         flat_logp = logp_buf.reshape(-1)
@@ -1501,7 +1554,15 @@ def main() -> None:
             for start in range(0, total, mb_size):
                 mb = b_inds[start:start + mb_size]
                 with amp():
-                    _, new_logp, entropy, new_val = agent.act(flat_obs[mb], flat_act[mb])
+                    if cfg.surv_coef > 0 and not agent.separate_critic:
+                        z_mb = agent.encode(flat_obs[mb])
+                        dist = Categorical(logits=agent.actor(z_mb))
+                        new_logp = dist.log_prob(flat_act[mb])
+                        entropy = dist.entropy()
+                        new_val = agent.critic(z_mb).squeeze(-1)
+                    else:
+                        z_mb = None
+                        _, new_logp, entropy, new_val = agent.act(flat_obs[mb], flat_act[mb])
                     new_logp, entropy, new_val = (new_logp.float(), entropy.float(),
                                                   new_val.float())
                     ratio = (new_logp - flat_logp[mb]).exp()
@@ -1509,6 +1570,8 @@ def main() -> None:
                     mb_adv = flat_adv[mb]
                     if cfg.norm_adv:
                         mb_adv = (mb_adv - mb_adv.mean()) / (mb_adv.std() + 1e-8)
+                    if cfg.surv_coef > 0 and beta > 0:
+                        mb_adv = mb_adv + beta * flat_sadv[mb]
 
                     pg1 = -mb_adv * ratio
                     pg2 = -mb_adv * torch.clamp(ratio, 1 - cfg.clip_coef, 1 + cfg.clip_coef)
@@ -1525,6 +1588,11 @@ def main() -> None:
 
                     ent = entropy.mean()
                     loss = pg_loss - current_ent_coef * ent + cfg.vf_coef * v_loss
+                    if cfg.surv_coef > 0:
+                        sv = agent.surv(z_mb if z_mb is not None else
+                                        agent.encode(flat_obs[mb])).squeeze(-1).float()
+                        sv_loss = 0.5 * ((sv - s_ret[mb]) ** 2).mean()
+                        loss = loss + cfg.surv_vf * sv_loss
 
                     if update <= cfg.value_warmup_updates:
                         # Critic-only warmup (as in train_symbolic.py): fit V on
@@ -1597,6 +1665,11 @@ def main() -> None:
             print(f"     buf: ent_mean {ent_buf_mean:.2f}  ent_p10 {ent_buf_p10:.2f}  "
                   f"spread {spread_mean:5.2f}  top_a {top_act_idx}@{top_act_frac:.0%}",
                   flush=True)
+            if cfg.surv_coef > 0:
+                print(f"     surv: V {float(sval_buf.mean()):+.3f}  "
+                      f"loss {sv_loss.item():.4f}  A_std {surv_adv_std:.4f}  "
+                      f"deaths {int(-surv_rew_buf.sum())}  beta {beta:.2f}",
+                      flush=True)
             if collapse_signals:
                 print(f"     ** collapse-warning: {' | '.join(collapse_signals)}",
                       flush=True)

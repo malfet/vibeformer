@@ -74,7 +74,8 @@ def load_pixel_agent(path, device) -> tuple[torch.nn.Module, dict]:
                   width=cfg["encoder_width"],
                   separate_critic=cfg.get("separate_critic", False),
                   in_hw=(cfg["obs_size"], cfg["obs_size"]),
-                  arch=cfg.get("arch", "nature"))
+                  arch=cfg.get("arch", "nature"),
+                  survival=cfg.get("surv_coef", 0) > 0)
     agent.load_state_dict(ckpt["agent"])
     return agent.to(device).eval(), cfg
 

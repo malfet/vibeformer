@@ -1281,6 +1281,44 @@ cuts off (`px128_scratch_alive1`, otherwise as `vine1`). Same games:
   critic sees ~100 steps, a third of a life (~345 steps, ~2300 points),
   so a death costs a third of what it should, whatever is added.
 
+### 39. The policy sees its deaths coming; a survival critic still does not lengthen lives (2026-12-09)
+
+**Death probe** (`tools/death_probe.py`): 48 sampled `scratch_f8`
+games, 39.6k steps, each labelled with the steps left until that
+life's death. ROC AUC on 9 held-out games:
+
+| Model | <= 16 | <= 64 | <= 256 |
+|---|---:|---:|---:|
+| -V (the score critic) | 0.82 | 0.81 | 0.67 |
+| linear on the frozen policy features | 0.86 | 0.86 | 0.83 |
+| policy encoder fine-tuned | 0.91 | 0.87 | 0.84 |
+| same net from random init, 8 frames | 0.84 | 0.87 | 0.80 |
+| same net from random init, newest frame only | 0.85 | 0.84 | 0.78 |
+
+(base rates 6% / 23% / 74%; the CNNs overfit after 1-2 epochs, best
+epoch shown.) The danger is already in the policy's features (linear ~
+fine-tuned), one frame predicts it as well as eight (an inner state is
+unlikely to help), and nothing exceeds ~0.9 (spawns are not on screen).
+The score critic ignores the far end: gamma 0.99.
+
+**Survival critic** (`--surv-coef`): a second head on the shared
+encoder, reward -1 per death, gamma 0.998 (~500 steps, more than a
+life); the policy follows A_score/std + 0.5 A_surv/std (each normalised
+on its own, survival term off for the first 30 updates).
+`px128_scratch_surv1`, otherwise as `vine1`:
+
+| Run | Sampled | Greedy | Life (s / g) | L1 clean (s / g) |
+|---|---:|---:|---:|---:|
+| `scratch_f8` (start) | 7123 | 6793 | 349 / 334 | 2 / 0 |
+| surv1 5M | 5588 | - | 306 / - | 0 / - |
+| surv1 10M | 6161 | 6142 | 351 / 345 | 6 / 4 |
+
+- The head fits (V ~ -0.7, loss 5e-4) and the policy does not collapse,
+  but lives end where they began and the score is lower.
+- Every 10M continuation of `scratch_f8` (Lessons 36-39) dips at 5M and
+  recovers to ~345-step lives: no control run (plain PPO, same settings)
+  was made, so these may be a wash of re-tuning a settled policy.
+
 ## Lessons ported from ../snake (2026-08-31)
 
 The snake project ran the same recipe on a much cheaper simulator and
