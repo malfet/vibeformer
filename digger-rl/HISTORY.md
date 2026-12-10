@@ -1258,6 +1258,29 @@ starts 0.3). Same games as Lesson 36:
   PPO's 4096, too little to steer the policy. Score within noise, lives
   unchanged.
 
+### 38. A survival bonus that grows with time alive halves the score (2026-12-03)
+
+`--alive-max` (code in 2bd9404, removed after): k steps into a life
+each step pays min(10, max(0, (k - 50) // 100 + 1)) raw points on top
+of the score, so a long life is worth a growing stream that a death
+cuts off (`px128_scratch_alive1`, otherwise as `vine1`). Same games:
+
+| Run | Sampled | Greedy | Life (s / g) | L1 done (s / g) |
+|---|---:|---:|---:|---:|
+| `scratch_f8` (start) | 7123 | 6793 | 349 / 334 | - |
+| alive1 5M | 2681 | - | 230 / - | 1/40 / - |
+| alive1 10M | 3501 | 3849 | 281 / 305 | 1/40 / 3/30 |
+
+- Lives got *shorter* in training (226 -> 187 steps by 2-3M), then
+  slowly recovered to 258; the policy all but stopped clearing level 1.
+- The counter is invisible: 8 frames span 24 steps, so the same screen
+  pays 0 or 10 per step. To the critic the bonus is noise of the size of
+  the score itself; it drowns the scoring signal and says nothing about
+  how to survive.
+- With Lessons 34-37: the reward is not the lever. At gamma 0.99 the
+  critic sees ~100 steps, a third of a life (~345 steps, ~2300 points),
+  so a death costs a third of what it should, whatever is added.
+
 ## Lessons ported from ../snake (2026-08-31)
 
 The snake project ran the same recipe on a much cheaper simulator and

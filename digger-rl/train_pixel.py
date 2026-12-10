@@ -417,13 +417,6 @@ class Config:
     bc_anchor_final: float | None = None
     teacher_policy: str = ""              # "" | "smart" | "greedy" | "dodge"
     time_penalty: float = 0.0             # subtracted per agent step
-    # Progressive survival reward (raw points per agent step, before
-    # --reward-scale): k steps into a life it pays
-    # min(max, max(0, (k - delay) // ramp + 1)); the counter restarts at
-    # every life (requires --episodic-life). 0 = off.
-    alive_max: float = 0.0
-    alive_delay: int = 50
-    alive_ramp: int = 100
     # BC warmup: before any PPO update, drive the env with the live
     # teacher's action for `warmup_steps` policy steps, recording
     # (pixel_obs, teacher_action) pairs. Then do `warmup_epochs` of
@@ -1043,11 +1036,6 @@ def parse_args() -> Config:
                         "rollout step and use its action as the BC-anchor "
                         "label for that state (online DAGGER-style). "
                         "Requires num_envs=1.")
-    p.add_argument("--alive-max", type=float, default=Config.alive_max,
-                   help="progressive survival reward cap, raw points per "
-                        "step (0 = off); see Config.alive_max")
-    p.add_argument("--alive-delay", type=int, default=Config.alive_delay)
-    p.add_argument("--alive-ramp", type=int, default=Config.alive_ramp)
     p.add_argument("--time-penalty", type=float, default=Config.time_penalty,
                    help="constant subtracted from reward every agent step; "
                         "pairs with --death-penalty to discourage stalling.")
@@ -1126,8 +1114,6 @@ def parse_args() -> Config:
         label_sets=tuple(a.label_sets), label_frac=a.label_frac,
         teacher_policy=a.teacher_policy,
         time_penalty=a.time_penalty,
-        alive_max=a.alive_max, alive_delay=a.alive_delay,
-        alive_ramp=a.alive_ramp,
         warmup_steps=a.warmup_steps,
         warmup_epochs=a.warmup_epochs,
         dagger_iters=a.dagger_iters,
@@ -1366,9 +1352,6 @@ def main() -> None:
         agent.to(memory_format=torch.channels_last)
     ep_returns_per_env = np.zeros(B, dtype=np.float32)
     ep_lengths_per_env = np.zeros(B, dtype=np.int64)
-    alive_steps = np.zeros(B, dtype=np.int64)     # agent steps into this life
-    if cfg.alive_max > 0:
-        assert cfg.episodic_life, "--alive-max needs --episodic-life"
     ep_returns: collections.deque[float] = collections.deque(maxlen=20)
     # Full-game scores (real_done only -- with episodic_life the per-life
     # dones carry cumulative partial scores). Drives --save-best.
@@ -1417,13 +1400,6 @@ def main() -> None:
         def absorb(step: int, sl: slice, obs_np, rewards, dones, infos):
             nonlocal global_step
             global_step += cfg.frame_skip * len(dones)
-            if cfg.alive_max > 0:
-                k = alive_steps[sl]
-                bonus = np.clip((k - cfg.alive_delay) // cfg.alive_ramp + 1,
-                                0, cfg.alive_max).astype(np.float32)
-                bonus[dones] = 0.0                 # nothing on the death step
-                rewards = rewards + bonus
-                alive_steps[sl] = np.where(dones, 0, k + 1)
             rewards = rewards * cfg.reward_scale
             if cfg.time_penalty > 0:
                 rewards = rewards - cfg.time_penalty
