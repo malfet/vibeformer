@@ -1,0 +1,295 @@
+"""Teacher-free expert iteration: search with the policy, distill the search.
+
+`collect`: CPU workers play the sampled policy (fresh games, plus fresh
+level starts with --start-prob). At chosen states s the emulator is
+branched once per action a: play a for --commit steps, then the
+policy for --horizon steps, --rollouts times with sampled actions
+(--greedy --rollouts 1: one exact rollout, the emulator is
+deterministic, but one rollout mistakes chance for cause). Q and the
+death rate are averaged over the rollouts; each one is worth
+
+    Q(s, a) = 0.02 x points  - death_cost   if it died
+                             + V(s_H)        if it lived
+
+with death_cost = 0.02 x --death-points (default 2300, the points of
+an average life: a death costs a life, not ~100 steps of play as the
+gamma-0.99 critic sees it). The search policy is
+
+    pi_search(a | s) ~ pi(a | s) exp((Q(s, a) - max Q) / tau)
+
+which keeps pi where all actions are alike and moves mass off the ones
+that die. States are labelled 16/48/96 steps before each of the
+policy's deaths (where the choice is made, Lesson 33) and at random
+(1 in --rand-every snapshots), so the policy is also held in place
+where nothing is at stake.
+
+`distill`: minimises KL(pi_search || pi) on the labels (encoder +
+actor; the critic is kept) and writes a new checkpoint.
+
+    python -m tools.expert_iter collect POLICY --out data/exit/it1.npz --minutes 60
+    python -m tools.expert_iter distill POLICY --data data/exit/it1.npz --out NEW.pt
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import multiprocessing as mp
+import queue
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from digger_env import DiggerEnv, preprocess_uint8, stack_offsets
+from tools.policies import load_pixel_agent
+from tools.symbolic_env import SymbolicDiggerEnv, env_step_skipped
+
+KEEP = 8                    # snapshot every KEEP steps
+BACKS = (16, 48, 96)        # label these many steps before a death
+NA = DiggerEnv.NUM_ACTIONS
+
+
+def _worker(idx: int, a, q, stop) -> None:
+    torch.set_num_threads(1)
+    torch.manual_seed(a.seed * 1000 + idx)
+    rng = np.random.default_rng(a.seed * 1000 + idx)
+    agent, cfg = load_pixel_agent(a.policy, torch.device("cpu"))
+    offs = stack_offsets(cfg["frame_stack"], cfg.get("frame_offsets", ()))
+    maxlen = offs[0] + 1
+    death_cost = 0.02 * a.death_points
+    env = SymbolicDiggerEnv(max_steps=10**9, clip_reward=False,
+                            episodic_life=False,
+                            start_states=a.start_states or None,
+                            start_prob=a.start_prob)
+
+    def frame():
+        f = preprocess_uint8(env._env._core.get_frame(), cfg["obs_size"],
+                             cfg["color"])
+        return f.transpose(2, 0, 1)                         # CHW
+
+    def x_of(st):
+        return np.concatenate([st[-1 - o] for o in offs], 0)
+
+    @torch.no_grad()
+    def policy(st):
+        z = agent.encode(torch.from_numpy(x_of(st)).float().div_(255)[None])
+        return F.log_softmax(agent.actor(z)[0], -1), z
+
+    def dead(info):
+        return bool(info.get("dying") or info.get("death_event"))
+
+    def branch(snap, stack, act):
+        env.restore_snapshot(snap)
+        st = collections.deque(stack, maxlen=maxlen)
+        score = env._env._last_score
+        s0 = score
+        for t in range(a.commit + a.horizon):
+            if t < a.commit:
+                x = act
+            else:
+                lp, _ = policy(st)
+                x = int(lp.argmax()) if a.greedy else int(
+                    torch.distributions.Categorical(logits=lp).sample())
+            _, _, done, info = env_step_skipped(env, x, 4)
+            st.append(frame())
+            if dead(info) or done:
+                return 0.02 * (env._env._last_score - s0) - death_cost, True
+        with torch.no_grad():
+            _, z = policy(st)
+            v = float(agent.critic(z)[0])
+        return 0.02 * (env._env._last_score - s0) + v, False
+
+    def label(snap, stack, kind, back):
+        lp, _ = policy(stack)
+        Q, D = np.zeros(NA, np.float32), np.zeros(NA, np.float32)
+        seeds = rng.integers(1 << 31, size=a.rollouts)
+        for x in range(NA):
+            for sd in seeds:
+                # common random numbers: rollout k of every action draws
+                # the same policy samples, so actions differ by the action
+                torch.manual_seed(int(sd))
+                qx, dx = branch(snap, stack, x)
+                Q[x] += qx / a.rollouts
+                D[x] += dx / a.rollouts
+        logits = lp.numpy() + (Q - Q.max()) / a.tau
+        tgt = np.exp(logits - logits.max())
+        tgt /= tgt.sum()
+        q.put(dict(x=x_of(stack), tgt=tgt.astype(np.float32),
+                   pi=np.exp(lp.numpy()).astype(np.float32), Q=Q, died=D,
+                   kind=kind, back=back, level=snaps_level[0]))
+
+    snaps_level = [1]
+    while not stop.is_set():
+        env.reset()
+        st = collections.deque([frame()] * maxlen, maxlen=maxlen)
+        snaps: collections.deque = collections.deque(
+            maxlen=max(BACKS) // KEEP + 2)
+        n, done = 0, False
+        while not done and not stop.is_set():
+            s = env._last_state
+            if n % KEEP == 0 and s.digger is not None and not s.dying:
+                snaps.append((n, env.snapshot(), list(st)))
+                if rng.integers(a.rand_every) == 0:
+                    cur = env.snapshot()
+                    snaps_level[0] = s.level
+                    label(snaps[-1][1], snaps[-1][2], 0, 0)
+                    env.restore_snapshot(cur)
+            lp, _ = policy(st)
+            act = int(torch.distributions.Categorical(logits=lp).sample())
+            _, _, done, info = env_step_skipped(env, act, 4)
+            n += 1
+            st.append(frame())
+            if not (dead(info) or done):
+                continue
+            cur = env.snapshot()
+            snaps_level[0] = env._last_state.level
+            for b in BACKS:
+                cand = [z for z in snaps if n - z[0] >= b]
+                if cand:
+                    n0, sn, sk = cand[-1]
+                    label(sn, sk, 1, n - n0)
+            env.restore_snapshot(cur)
+            while not done and (env._last_state.dying
+                                or env._last_state.digger is None):
+                _, _, done, info = env_step_skipped(env, 0, 4)
+            st = collections.deque([frame()] * maxlen, maxlen=maxlen)
+            snaps.clear()
+            n = 0
+    env.close()
+
+
+def collect(a) -> None:
+    ctx = mp.get_context("spawn")
+    q, stop = ctx.Queue(maxsize=256), ctx.Event()
+    ps = [ctx.Process(target=_worker, args=(i, a, q, stop), daemon=True)
+          for i in range(a.workers)]
+    for p in ps:
+        p.start()
+    out, t0, last = [], time.time(), time.time()
+    while time.time() - t0 < a.minutes * 60:
+        try:
+            out.append(q.get(timeout=5))
+        except queue.Empty:
+            pass
+        if time.time() - last > 300:
+            last = time.time()
+            _report(out, time.time() - t0)
+    stop.set()
+    time.sleep(2)
+    while True:
+        try:
+            out.append(q.get_nowait())
+        except queue.Empty:
+            break
+    for p in ps:
+        p.join(timeout=10)
+        if p.is_alive():
+            p.terminate()
+    _report(out, time.time() - t0)
+    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+    np.savez(a.out, **{k: np.stack([o[k] for o in out]) if
+                       isinstance(out[0][k], np.ndarray) else
+                       np.array([o[k] for o in out]) for k in out[0]})
+    print(f"wrote {a.out}: {len(out)} labels", flush=True)
+
+
+def _report(out, sec) -> None:
+    if not out:
+        print(f"{sec / 60:.0f} min: no labels yet", flush=True)
+        return
+    kind = np.array([o["kind"] for o in out])
+    died = np.stack([o["died"] for o in out])
+    pi = np.stack([o["pi"] for o in out])
+    tgt = np.stack([o["tgt"] for o in out])
+    p_die = (pi * died).sum(1)              # policy mass on fatal actions
+    t_die = (tgt * died).sum(1)
+    kl = (tgt * (np.log(tgt + 1e-9) - np.log(pi + 1e-9))).sum(1)
+    for k, name in ((1, "pre-death"), (0, "random")):
+        m = kind == k
+        if m.any():
+            print(f"{sec / 60:.0f} min {name:9s} n {m.sum():5d}  "
+                  f"death rate {died[m].mean():.2f}  all die "
+                  f"{(died[m] == 1).all(1).mean():.2f}  spread "
+                  f"{(died[m].max(1) - died[m].min(1)).mean():.2f}  pi death "
+                  f"{p_die[m].mean():.3f} -> search {t_die[m].mean():.3f}  "
+                  f"KL {kl[m].mean():.3f}", flush=True)
+
+
+def distill(a) -> None:
+    dev = torch.device(a.device)
+    torch.manual_seed(a.seed)
+    agent, cfg = load_pixel_agent(a.policy, dev)
+    zs = [np.load(f) for f in a.data]
+    X = torch.from_numpy(np.concatenate([z["x"] for z in zs]))
+    T = torch.from_numpy(np.concatenate([z["tgt"] for z in zs]))
+    n = len(X)
+    params = [p for k, p in agent.named_parameters()
+              if not k.startswith(("critic", "surv"))]
+    opt = torch.optim.Adam(params, lr=a.lr)
+    agent.train()
+    for ep in range(a.epochs):
+        perm = torch.randperm(n)
+        tot, cnt = 0.0, 0
+        for s in range(0, n, a.batch):
+            j = perm[s:s + a.batch]
+            lp = F.log_softmax(agent.actor(agent.encode(
+                X[j].to(dev).float().div_(255))), -1)
+            t = T[j].to(dev)
+            loss = (t * (torch.log(t + 1e-9) - lp)).sum(-1).mean()
+            opt.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(params, 0.5)
+            opt.step()
+            tot += float(loss) * len(j)
+            cnt += len(j)
+        print(f"epoch {ep + 1}: KL(search || pi) {tot / cnt:.4f}", flush=True)
+    ck = torch.load(a.policy, map_location="cpu", weights_only=False)
+    ck["agent"] = {k: v.cpu() for k, v in agent.state_dict().items()}
+    ck["config"] = dict(ck["config"], expert_iter=dict(
+        policy=a.policy, data=a.data, epochs=a.epochs, lr=a.lr))
+    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+    torch.save(ck, a.out)
+    print(f"wrote {a.out}", flush=True)
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("collect")
+    c.add_argument("policy")
+    c.add_argument("--out", required=True)
+    c.add_argument("--minutes", type=float, default=60)
+    c.add_argument("--workers", type=int, default=12)
+    c.add_argument("--commit", type=int, default=4,
+                   help="steps the branch action is held")
+    c.add_argument("--horizon", type=int, default=64)
+    c.add_argument("--rollouts", type=int, default=4,
+                   help="rollouts per action (Q and death rate averaged)")
+    c.add_argument("--greedy", action="store_true",
+                   help="greedy instead of sampled rollouts (use with "
+                        "--rollouts 1: the emulator is deterministic)")
+    c.add_argument("--death-points", type=float, default=2300)
+    c.add_argument("--tau", type=float, default=10.0)
+    c.add_argument("--rand-every", type=int, default=6)
+    c.add_argument("--start-states", default="data/save/levels_fresh")
+    c.add_argument("--start-prob", type=float, default=0.3)
+    c.add_argument("--seed", type=int, default=0)
+    d = sub.add_parser("distill")
+    d.add_argument("policy")
+    d.add_argument("--data", nargs="+", required=True)
+    d.add_argument("--out", required=True)
+    d.add_argument("--epochs", type=int, default=3)
+    d.add_argument("--lr", type=float, default=3e-5)
+    d.add_argument("--batch", type=int, default=128)
+    d.add_argument("--device", default="mps")
+    d.add_argument("--seed", type=int, default=0)
+    a = p.parse_args()
+    collect(a) if a.cmd == "collect" else distill(a)
+
+
+if __name__ == "__main__":
+    main()

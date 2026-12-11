@@ -1330,6 +1330,33 @@ on its own, survival term off for the first 30 updates).
   did. The survival term buys caution, not skill; it trades against
   the risky last emeralds instead of teaching how to dodge.
 
+### 40. Expert iteration with short policy rollouts copies noise (2026-12-11)
+
+`tools/expert_iter.py`, teacher-free: at states 16/48/96 steps before
+each of the policy's deaths and at 1 in 6 random states, each of the 6
+actions is held 4 steps, then the sampled policy plays 64 more, 4 times
+(common random numbers across actions). Q = 0.02 x points, -46 (2300
+points, a whole life) if it died, + V(s_H) if alive. Target pi(a) x
+exp((Q - max Q) / 10); distill KL(target || pi) on this and the last
+round's labels (3 epochs, lr 3e-5). 4 rounds from `scratch_f8`, ~4200
+labels per 75-minute round on 12 CPU workers.
+
+| Policy | Sampled (s99) | Life | Greedy s5 / s11 | Life s5 / s11 |
+|---|---:|---:|---:|---:|
+| `scratch_f8` | 7123 | 349 | 6793 / 7584 | 334 / 372 |
+| round 1 | 6684 | 342 | 6871 / 6643 | 335 / 342 |
+| round 2 | 6241 | 336 | - | - |
+| round 3 | 6137 | 334 | - | - |
+| round 4 | 5685 | 305 | 7239 / 6836 | 380 / 349 |
+
+- The search barely beats the policy: mass on actions whose rollouts
+  died, 0.23 -> 0.20 at random states, 0.55 -> 0.49 before deaths, and
+  with 4 rollouts the gap between actions (~0.35) is about the noise.
+- Distilling that is distilling noise: sampled play falls each round,
+  and the policy's own mass on dying actions rises (0.230 -> 0.248).
+  The greedy 380-step lives on seed 5 do not repeat on seed 11.
+- Not yet checked: whether the search *player* is better at all.
+
 ## Lessons ported from ../snake (2026-08-31)
 
 The snake project ran the same recipe on a much cheaper simulator and
