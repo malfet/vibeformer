@@ -1355,7 +1355,15 @@ labels per 75-minute round on 12 CPU workers.
 - Distilling that is distilling noise: sampled play falls each round,
   and the policy's own mass on dying actions rises (0.230 -> 0.248).
   The greedy 380-step lives on seed 5 do not repeat on seed 11.
-- Not yet checked: whether the search *player* is better at all.
+- The search *is* a better player (`expert_iter play`, fresh games,
+  search every 8 steps, its mode held 4 steps, policy in between):
+  12 games 6729 +- 500, life **424 +- 25**, level 1.8; the policy alone
+  in the same harness, 36 games: 6397 +- 286, life 324 +- 10. +31%
+  life at the same score, overriding the policy's argmax in only 10% of
+  decisions (194/1910). The operator works; the distillation lost it:
+  the soft target moves ~3% of probability mass, sampling washes that
+  out, and the labels came from states the policy visits, not the ones
+  the search player reaches.
 
 ## Lessons ported from ../snake (2026-08-31)
 

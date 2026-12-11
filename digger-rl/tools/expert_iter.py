@@ -121,6 +121,9 @@ def _worker(idx: int, a, q, stop) -> None:
                    pi=np.exp(lp.numpy()).astype(np.float32), Q=Q, died=D,
                    kind=kind, back=back, level=snaps_level[0]))
 
+    if a.cmd == "play":
+        _play(a, env, idx, q, frame, policy, branch, maxlen)
+        return
     snaps_level = [1]
     while not stop.is_set():
         env.reset()
@@ -159,6 +162,85 @@ def _worker(idx: int, a, q, stop) -> None:
             snaps.clear()
             n = 0
     env.close()
+
+
+def _play(a, env, idx, q, frame, policy, branch, maxlen) -> None:
+    """Full fresh games; every --every steps the search picks the
+    action (mode of pi x exp(Q / tau)) and holds it --commit steps; the
+    sampled policy plays the rest. --every 0 = the policy alone."""
+    rng = np.random.default_rng(a.seed * 1000 + idx)
+    for g in range(a.games):
+        env.reset()
+        st = collections.deque([frame()] * maxlen, maxlen=maxlen)
+        n, deaths, done, searches, overrides = 0, 0, False, 0, 0
+        plan: list[int] = []
+        while not done and n < a.max_steps:
+            s = env._last_state
+            if (a.every and not plan and n % a.every == 0
+                    and s.digger is not None and not s.dying):
+                snap, stack = env.snapshot(), list(st)
+                lp, _ = policy(st)
+                Q = np.zeros(NA, np.float32)
+                seeds = rng.integers(1 << 31, size=a.rollouts)
+                for x in range(NA):
+                    for sd in seeds:
+                        torch.manual_seed(int(sd))
+                        Q[x] += branch(snap, stack, x)[0] / a.rollouts
+                env.restore_snapshot(snap)
+                best = int(np.argmax(lp.numpy() + (Q - Q.max()) / a.tau))
+                searches += 1
+                overrides += best != int(lp.argmax())
+                plan = [best] * a.commit
+                torch.manual_seed(int(rng.integers(1 << 31)))
+            if plan:
+                act = plan.pop(0)
+            else:
+                lp, _ = policy(st)
+                act = int(torch.distributions.Categorical(logits=lp).sample())
+            _, _, done, info = env_step_skipped(env, act, 4)
+            n += 1
+            st.append(frame())
+            if info.get("dying") or info.get("death_event") or done:
+                deaths += 1
+                plan = []
+                while not done and (env._last_state.dying
+                                    or env._last_state.digger is None):
+                    _, _, done, info = env_step_skipped(env, 0, 4)
+                st = collections.deque([frame()] * maxlen, maxlen=maxlen)
+        r = dict(worker=idx, game=g, score=env._env._last_score,
+                 level=env._last_state.level, steps=n, deaths=deaths,
+                 searches=searches, overrides=overrides)
+        print(f"[w{idx}] {r}", flush=True)
+        q.put(r)
+    q.put("done")
+    env.close()
+
+
+def play(a) -> None:
+    ctx = mp.get_context("spawn")
+    q, stop = ctx.Queue(), ctx.Event()
+    ps = [ctx.Process(target=_worker, args=(i, a, q, stop), daemon=True)
+          for i in range(a.workers)]
+    for p in ps:
+        p.start()
+    res, live = [], a.workers
+    while live:
+        r = q.get()
+        if r == "done":
+            live -= 1
+        else:
+            res.append(r)
+    for p in ps:
+        p.join(timeout=10)
+    sc = np.array([r["score"] for r in res], float)
+    life = np.array([r["steps"] / max(r["deaths"], 1) for r in res])
+    lv = np.array([r["level"] for r in res])
+    se = lambda v: v.std(ddof=1) / np.sqrt(len(v)) if len(v) > 1 else 0.0
+    print(f"{'search' if a.every else 'policy'} x {len(res)} games: score "
+          f"{sc.mean():.0f} +- {se(sc):.0f}  life {life.mean():.0f} +- "
+          f"{se(life):.0f}  level {lv.mean():.1f}  overrides "
+          f"{sum(r['overrides'] for r in res)}/"
+          f"{sum(r['searches'] for r in res)}", flush=True)
 
 
 def collect(a) -> None:
@@ -287,8 +369,25 @@ def main() -> None:
     d.add_argument("--batch", type=int, default=128)
     d.add_argument("--device", default="mps")
     d.add_argument("--seed", type=int, default=0)
+    g = sub.add_parser("play", help="play full games with the search "
+                       "as the player (does the search beat the policy?)")
+    g.add_argument("policy")
+    g.add_argument("--games", type=int, default=1, help="per worker")
+    g.add_argument("--workers", type=int, default=12)
+    g.add_argument("--every", type=int, default=8,
+                   help="search every N steps (0 = policy alone)")
+    g.add_argument("--commit", type=int, default=4)
+    g.add_argument("--horizon", type=int, default=64)
+    g.add_argument("--rollouts", type=int, default=4)
+    g.add_argument("--greedy", action="store_true")
+    g.add_argument("--death-points", type=float, default=2300)
+    g.add_argument("--tau", type=float, default=10.0)
+    g.add_argument("--max-steps", type=int, default=6000)
+    g.add_argument("--seed", type=int, default=0)
     a = p.parse_args()
-    collect(a) if a.cmd == "collect" else distill(a)
+    if a.cmd == "play":
+        a.start_states, a.start_prob, a.rand_every = "", 0.0, 1
+    {"collect": collect, "distill": distill, "play": play}[a.cmd](a)
 
 
 if __name__ == "__main__":
