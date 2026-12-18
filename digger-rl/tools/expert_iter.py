@@ -83,6 +83,11 @@ def _worker(idx: int, a, q, stop) -> None:
 
     def branch(snap, stack, act):
         env.restore_snapshot(snap)
+        if a.reseed:
+            # a fresh game RNG per rollout (drawn from the rollout's torch
+            # seed, so common across actions): the rollouts then sample
+            # futures instead of replaying the one the snapshot holds
+            env._env.poke_rng(int(torch.randint(1 << 31, (1,))))
         st = collections.deque(stack, maxlen=maxlen)
         score = env._env._last_score
         s0 = score
@@ -408,6 +413,8 @@ def main() -> None:
     c.add_argument("--start-states", default="data/save/levels_fresh")
     c.add_argument("--start-prob", type=float, default=0.3)
     c.add_argument("--seed", type=int, default=0)
+    c.add_argument("--reseed", action="store_true",
+                   help="reseed the game RNG in every search rollout")
     d = sub.add_parser("distill")
     d.add_argument("policy")
     d.add_argument("--data", nargs="+", required=True)
@@ -436,6 +443,8 @@ def main() -> None:
     g.add_argument("--danger-k", type=int, default=64)
     g.add_argument("--danger-thr", type=float, default=0.4)
     g.add_argument("--record", help="dir: save the player's states")
+    g.add_argument("--reseed", action="store_true",
+                   help="reseed the game RNG in every search rollout")
     g.add_argument("--anchor-every", type=int, default=32)
     g.add_argument("--seed", type=int, default=0)
     a = p.parse_args()

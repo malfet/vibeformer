@@ -61,6 +61,7 @@ LIVES_OFFSET = 0x259F2  # uint8
 # gamedat[curplayer].level (main.c), int16, 1-based. Found as the only
 # byte equal to the level at every level start of 8 games (levels 1-3).
 LEVEL_OFFSET = 0x2599E
+RANDV_OFFSET = 0x2599A  # dgstate.randv, uint32 LE: randv = randv*0x15a4e35+1
 # gamedat.levdone, the int16 right after it: -1 from the moment the last
 # emerald is eaten or the last monster killed (main.c checklevdone),
 # ~57 agent steps before the level counter moves on.
@@ -591,6 +592,13 @@ class DiggerEnv:
         self._prev_lives = lives
         if self._read_lives() != lives:
             raise RuntimeError("lives poke did not take")
+
+    def poke_rng(self, value: int) -> None:
+        """Overwrite the game's random state (main.c randno: an LCG in
+        dgstate.randv), so the future from here differs from the one the
+        snapshot would replay: monster turns, spawn choices."""
+        self._core.write_memory_region(
+            0, RANDV_OFFSET, int(value & 0xFFFFFFFF).to_bytes(4, "little"))
 
     def _poke(self, offset: int, value: int) -> None:
         """Write an int16 into game RAM.

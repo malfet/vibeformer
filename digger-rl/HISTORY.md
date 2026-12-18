@@ -1442,6 +1442,34 @@ buys, not the head (it agrees with the policy 98% of the time).
   Test: rerun the search player with the RNG reseeded in each rollout;
   whatever gain survives is the learnable part.
 
+### 44. Most of the search's edge is lookahead, not foresight of the RNG (2026-12-17)
+
+The game's random state is `dgstate.randv` at `0x2599A` (uint32 LE;
+649 of 652 changes over 3000 frames follow main.c's LCG
+randv * 0x15a4e35 + 1). `DiggerEnv.poke_rng` writes it with
+`write_memory_region`; a restored snapshot replays byte-identically,
+a reseeded one diverges (and is itself deterministic).
+`expert_iter play --reseed` gives every search rollout a fresh RNG,
+drawn from the rollout's seed so common across actions: the search
+then samples futures instead of replaying the real one. Same gate and
+seed as Lesson 41:
+
+| Player | Games | Score | Life |
+|---|---:|---:|---:|
+| policy alone | 36 | 6397 +- 286 | 324 +- 10 |
+| gated search, real future (Lessons 41-43) | 24 / 48 / 72 | 7972 / 7780 / 8193 | 453 / 454 / 488 |
+| **gated search, reseeded** | 30 | **7451 +- 291** | **406 +- 18** |
+
+- About 60% of the gain survives (+82 of ~+140 steps, +1050 of ~+1600
+  points): most of the edge is lookahead over plausible futures, which
+  a policy could in principle learn; ~40% was knowing the real one.
+- So Lessons 42-43 did not fail only because the target was
+  clairvoyant. The labels mix the two, and ~10k states of it is far
+  too little for a pixel network to pick out the learnable part.
+
+Timing, for reference: the game updates every 4-5 emulator frames
+(~15 Hz at 70 fps), so one agent step (4 frames) is ~0.85 of a tick.
+
 ## Lessons ported from ../snake (2026-08-31)
 
 The snake project ran the same recipe on a much cheaper simulator and
