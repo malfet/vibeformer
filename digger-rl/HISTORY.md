@@ -1496,6 +1496,52 @@ ticks, so gamma 0.99 spans twice the game time
   the death probe (Lesson 39) predicts as well from one frame as from
   eight. scratch_f8 became the base only by its sampled score.
 
+### 46. Gamma 0.995 on the teacher-free base keeps level 1 but does not lengthen lives (2026-12-19)
+
+`scratch_f8` fine-tuned 10M frames with `--gamma 0.995` (30 critic-only
+updates first), 30% fresh level starts, lr 1.5e-4, ent 0.003 -> 0.002
+(`px128_scratch_g995ft`, `logs/run_scratch_g995ft.sh`). Same games:
+
+| Policy | Sampled | Greedy | Life (s / g) | L1 done s / g |
+|---|---:|---:|---:|---:|
+| `scratch_f8` (re-evaluated, same day) | 6516 +- 224 | 7298 +- 243 | 321 / 346 | 34/40 / 27/30 |
+| g995ft 10M | 6708 +- 270 | 6592 +- 288 | 349 / 340 | 28/40 / 25/30 |
+
+- Level starts did their job: level 1 is still finished (the from-scratch
+  g995 of Lesson 33 finished it 3/40).
+- The +45% lives of Lesson 33 did not come: +9% sampled, -2% greedy,
+  both within noise. That gain was the horizon trading score for life
+  in a policy still learning; on a converged policy the critic's longer
+  view changes little.
+- `scratch_f8` re-evaluated on the same seeds gave 6516 / 7298, not the
+  7123 / 6793 of Lesson 35: CPU evaluation is not bit-reproducible, so
+  every comparison here re-runs the base in the same batch.
+
+### 47. Soft distillation of the search, reseeded or not, changes nothing (2026-12-19)
+
+The gated search player (T 0.4) with the game RNG reseeded in every
+rollout, recorded over 120 games (`logs/run_exit3.sh`): 7347 +- 130,
+life 385 +- 6 (Lesson 44: 7451 / 406), 1689 overrides in 9922 searches,
+14012 states. `distill` (now reads `play --record` dirs) with a soft
+target: KL to pi x exp(Q / tau) where the search ran, KL to pi at the
+anchor states; 3 epochs, lr 3e-5. Control: the same on the 72
+non-reseeded games of Lesson 43 (12596 states).
+
+| Policy | Sampled | Greedy | Life (s / g) | L1 done s / g |
+|---|---:|---:|---:|---:|
+| `scratch_f8` | 6516 +- 224 | 7298 +- 243 | 321 / 346 | 34/40 / 27/30 |
+| soft, reseeded search | 6299 +- 262 | 7217 +- 283 | 331 / 359 | 32/40 / 28/30 |
+| soft, real-future search | 6698 +- 230 | 7248 +- 301 | 338 / 359 | 35/40 / 26/30 |
+
+- Neither transfers: everything is within one standard error of the
+  base. KL(search || pi) only fell 0.098 -> 0.089, the same picture as
+  Lesson 43: the policy's features do not carry what the search sees.
+- Removing the foresight from the labels did not help either; the
+  missing piece is representation, not label noise.
+- With Lessons 42-43 and 46: the search's gain stays a play-time gain.
+  Code removed after this lesson (kept in the commit that adds it).
+- No new checkpoint: nothing beat `scratch_f8` on both sampled and greedy.
+
 ## Lessons ported from ../snake (2026-08-31)
 
 The snake project ran the same recipe on a much cheaper simulator and
