@@ -1539,7 +1539,7 @@ non-reseeded games of Lesson 43 (12596 states).
 - Removing the foresight from the labels did not help either; the
   missing piece is representation, not label noise.
 - With Lessons 42-43 and 46: the search's gain stays a play-time gain.
-  Code removed after this lesson (kept in the commit that adds it).
+  Code removed after this lesson (kept in 429e3b3).
 - No new checkpoint: nothing beat `scratch_f8` on both sampled and greedy.
 
 ## Lessons ported from ../snake (2026-08-31)

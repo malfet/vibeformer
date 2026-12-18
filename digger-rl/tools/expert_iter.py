@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import argparse
 import collections
-import glob
 import multiprocessing as mp
 import queue
 import time
@@ -358,23 +357,9 @@ def distill(a) -> None:
     dev = torch.device(a.device)
     torch.manual_seed(a.seed)
     agent, cfg = load_pixel_agent(a.policy, dev)
-    files = [f for d in a.data for f in (sorted(glob.glob(f"{d}/*.npz"))
-                                         if Path(d).is_dir() else [d])]
-    zs = [np.load(f) for f in files]
-
-    def target(z):
-        if "tgt" in z:  # collect
-            return z["tgt"]
-        # play --record: the search's improved policy pi x exp(Q / tau)
-        # where it searched, the policy itself at anchor states
-        pi, Q = z["pi"], np.nan_to_num(z["Q"])
-        lg = np.log(pi + 1e-9) + (Q - Q.max(-1, keepdims=True)) / a.tau
-        t = np.exp(lg - lg.max(-1, keepdims=True))
-        return (t / t.sum(-1, keepdims=True)).astype(np.float32)
-
+    zs = [np.load(f) for f in a.data]
     X = torch.from_numpy(np.concatenate([z["x"] for z in zs]))
-    T = torch.from_numpy(np.concatenate([target(z) for z in zs]))
-    print(f"{len(files)} files, {len(X)} states", flush=True)
+    T = torch.from_numpy(np.concatenate([z["tgt"] for z in zs]))
     n = len(X)
     params = [p for k, p in agent.named_parameters()
               if not k.startswith(("critic", "surv"))]
@@ -439,8 +424,6 @@ def main() -> None:
     d.add_argument("--batch", type=int, default=128)
     d.add_argument("--device", default="mps")
     d.add_argument("--seed", type=int, default=0)
-    d.add_argument("--tau", type=float, default=10.0,
-                   help="play --record data: target pi x exp(Q / tau)")
     g = sub.add_parser("play", help="play full games with the search "
                        "as the player (does the search beat the policy?)")
     g.add_argument("policy")
