@@ -515,3 +515,4 @@ Commit and run search
 Yes, go ahead. And may be update the artifact with all the findings
 Give it a try
 Sure, commit changes lessons and let's try reseed rng, and may be try slightly different approach - is time step in game to tight? I.e. digger probably runs at 20 FPS or something, is each of our steps smaller than this value? Perhaps increasing number of emulated frames/instructions between actions will help model learn better? Also, I noticed we sort of stuck with f8 variant, is there a proof that it is better than f4?
+Looks like it finished

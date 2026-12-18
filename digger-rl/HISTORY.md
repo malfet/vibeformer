@@ -1470,6 +1470,32 @@ seed as Lesson 41:
 Timing, for reference: the game updates every 4-5 emulator frames
 (~15 Hz at 70 fps), so one agent step (4 frames) is ~0.85 of a tick.
 
+### 45. Frame skip 8 does not buy a longer horizon; it loses level 1 (2026-12-18)
+
+The scratch1 recipe of Lesson 33 (f4, random init, 20M emulator
+frames, gamma 0.99) at `--frame-skip 8`: one decision per ~1.7 game
+ticks, so gamma 0.99 spans twice the game time
+(`px128_ppo_scratch_skip8`). Same games, `evaluate.py --frame-skip 8`:
+
+| Run | Sampled | Greedy | Life, steps (s / g) | Life, frames (s / g) | L1 done s / g |
+|---|---:|---:|---:|---:|---:|
+| scratch1, skip 4 (10M) | 3021 (20 games) | - | 260 | 1040 | 19/20 |
+| skip 8 (10.6M) | 1934 | - | 108 | 864 | 0/40 |
+| scratch1, skip 4 (20M) | 4885 | 5499 | 267 / 289 | 1068 / 1155 | 37/40 / 30/30 |
+| skip 8 (20M) | 2515 | 2631 | 124 / 129 | 989 / 1034 | 4/40 / 2/30 |
+
+- Training returns matched until ~5.5M frames; then scratch1 learned to
+  finish level 1 (avg_ret 8 -> 22) and skip 8 did not (12 -> 16).
+- Lives are *shorter* in game time, not longer: a doubled horizon in
+  steps did not make the agent value life, and coarser control (turns
+  only take on the tile grid) costs both dodging and the precise
+  routes to the last emeralds. Half the decisions per frame also means
+  half the PPO samples per frame.
+- On f4 vs f8 (asked): no evidence either is better. Lesson 33's single
+  runs split (sampled f8 +350, greedy f4 +160, both within noise) and
+  the death probe (Lesson 39) predicts as well from one frame as from
+  eight. scratch_f8 became the base only by its sampled score.
+
 ## Lessons ported from ../snake (2026-08-31)
 
 The snake project ran the same recipe on a much cheaper simulator and
