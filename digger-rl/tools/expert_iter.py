@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import glob
 import multiprocessing as mp
 import queue
 import time
@@ -122,7 +123,7 @@ def _worker(idx: int, a, q, stop) -> None:
                    kind=kind, back=back, level=snaps_level[0]))
 
     if a.cmd == "play":
-        _play(a, env, idx, q, frame, policy, branch, maxlen)
+        _play(a, env, idx, q, frame, policy, branch, maxlen, offs)
         return
     snaps_level = [1]
     while not stop.is_set():
@@ -164,39 +165,96 @@ def _worker(idx: int, a, q, stop) -> None:
     env.close()
 
 
-def _play(a, env, idx, q, frame, policy, branch, maxlen) -> None:
+def _play(a, env, idx, q, frame, policy, branch, maxlen, offs) -> None:
     """Full fresh games; every --every steps the search picks the
     action (mode of pi x exp(Q / tau)) and holds it --commit steps; the
     sampled policy plays the rest. --every 0 = the policy alone."""
     rng = np.random.default_rng(a.seed * 1000 + idx)
+    probe = None
+    if a.danger:
+        # linear death probe on the policy features (tools.death_probe
+        # fit --linear-out): search only where p(die within k) > thr
+        d = torch.load(a.danger, map_location="cpu")
+        ki = list(d["ks"]).index(a.danger_k)
+        probe = (d["mu"], d["sd"], d["w"][ki], float(d["b"][ki]))
+
+    qhead = torch.load(a.qhead, map_location="cpu",
+                       weights_only=False) if a.qhead else None
+    if qhead is not None:
+        qnet = _qnet(qhead["dim"])
+        qnet.load_state_dict(qhead["state"])
+        qnet.eval()
+
+    @torch.no_grad()
+    def qhat(st):
+        _, z = policy(st)
+        return qnet((z - qhead["mu"]) / qhead["sd"])[0].numpy()
+
+    last_q = (None, None)
+
+    def risky(st):
+        if probe is None:
+            return True
+        _, z = policy(st)
+        mu, sd, w, b = probe
+        p = torch.sigmoid(((z[0] - mu) / sd) @ w + b)
+        return float(p) > a.danger_thr
+
     for g in range(a.games):
         env.reset()
         st = collections.deque([frame()] * maxlen, maxlen=maxlen)
         n, deaths, done, searches, overrides = 0, 0, False, 0, 0
         plan: list[int] = []
+        searched_here = False
+        rec = collections.defaultdict(list)
         while not done and n < a.max_steps:
             s = env._last_state
             if (a.every and not plan and n % a.every == 0
-                    and s.digger is not None and not s.dying):
+                    and s.digger is not None and not s.dying
+                    and risky(st)):
                 snap, stack = env.snapshot(), list(st)
                 lp, _ = policy(st)
-                Q = np.zeros(NA, np.float32)
-                seeds = rng.integers(1 << 31, size=a.rollouts)
-                for x in range(NA):
-                    for sd in seeds:
-                        torch.manual_seed(int(sd))
-                        Q[x] += branch(snap, stack, x)[0] / a.rollouts
-                env.restore_snapshot(snap)
+                if qhead is not None:
+                    # the learned search: Q from the head, no emulator
+                    Q, D = qhat(st), np.full(NA, np.nan, np.float32)
+                else:
+                    Q, D = np.zeros(NA, np.float32), np.zeros(NA, np.float32)
+                    seeds = rng.integers(1 << 31, size=a.rollouts)
+                    for x in range(NA):
+                        for sd in seeds:
+                            torch.manual_seed(int(sd))
+                            qx, dx = branch(snap, stack, x)
+                            Q[x] += qx / a.rollouts
+                            D[x] += dx / a.rollouts
+                    env.restore_snapshot(snap)
+                last_q = (Q, D)
                 best = int(np.argmax(lp.numpy() + (Q - Q.max()) / a.tau))
                 searches += 1
                 overrides += best != int(lp.argmax())
                 plan = [best] * a.commit
+                searched_here = True
                 torch.manual_seed(int(rng.integers(1 << 31)))
+            from_plan = len(plan) == a.commit and searched_here
+            searched_here = False
             if plan:
                 act = plan.pop(0)
+                if a.record:
+                    lp, _ = policy(st)
             else:
                 lp, _ = policy(st)
                 act = int(torch.distributions.Categorical(logits=lp).sample())
+            # record the search player's states (DAgger): each searched
+            # state with the action it chose, plus 1 in --anchor-every
+            # other steps (action -1) to hold the policy in place there
+            if a.record and (from_plan or rng.integers(a.anchor_every) == 0):
+                rec["x"].append(np.concatenate([st[-1 - o] for o in offs], 0))
+                rec["pi"].append(np.exp(lp.numpy()).astype(np.float32))
+                rec["act"].append(act if from_plan else -1)
+                rec["override"].append(from_plan
+                                       and act != int(lp.argmax()))
+                nan = np.full(NA, np.nan, np.float32)
+                rec["Q"].append(last_q[0] if from_plan else nan)
+                rec["died"].append(last_q[1] if from_plan else nan)
             _, _, done, info = env_step_skipped(env, act, 4)
             n += 1
             st.append(frame())
@@ -212,6 +270,13 @@ def _play(a, env, idx, q, frame, policy, branch, maxlen) -> None:
                  searches=searches, overrides=overrides)
         print(f"[w{idx}] {r}", flush=True)
         q.put(r)
+        if a.record and rec["x"]:
+            Path(a.record).mkdir(parents=True, exist_ok=True)
+            np.savez(f"{a.record}/w{idx}_g{g}_s{a.seed}.npz",
+                     x=np.stack(rec["x"]), pi=np.stack(rec["pi"]),
+                     act=np.array(rec["act"], np.int8),
+                     override=np.array(rec["override"], bool),
+                     Q=np.stack(rec["Q"]), died=np.stack(rec["died"]))
     q.put("done")
     env.close()
 
@@ -301,6 +366,8 @@ def _report(out, sec) -> None:
 
 
 def distill(a) -> None:
+    if a.hard:
+        return distill_hard(a)
     dev = torch.device(a.device)
     torch.manual_seed(a.seed)
     agent, cfg = load_pixel_agent(a.policy, dev)
@@ -337,6 +404,147 @@ def distill(a) -> None:
     print(f"wrote {a.out}", flush=True)
 
 
+def distill_hard(a) -> None:
+    """On `play --record` data: cross-entropy on the search player's
+    action where it overrode the policy's argmax (all steps of the held
+    plan), + --kl-coef x KL(pi_old || pi) on every recorded state, so
+    the ~90% of states where search and policy agree stay put."""
+    dev = torch.device(a.device)
+    torch.manual_seed(a.seed)
+    agent, cfg = load_pixel_agent(a.policy, dev)
+    files = [f for d in a.data for f in
+             (sorted(glob.glob(f"{d}/*.npz")) if Path(d).is_dir() else [d])]
+    zs = [np.load(f) for f in files]
+    X = torch.from_numpy(np.concatenate([z["x"] for z in zs]))
+    P = torch.from_numpy(np.concatenate([z["pi"] for z in zs]))
+    A = torch.from_numpy(np.concatenate([z["act"] for z in zs])).long()
+    O = torch.from_numpy(np.concatenate([z["override"] for z in zs]))
+    W = O.float() + a.ce_agree * ((A >= 0) & ~O).float()
+    n = len(X)
+    print(f"{len(files)} files, {n} states: {int((A >= 0).sum())} searched,"
+          f" {int(O.sum())} overrides", flush=True)
+    params = [p for k, p in agent.named_parameters()
+              if not k.startswith(("critic", "surv"))]
+    opt = torch.optim.Adam(params, lr=a.lr)
+    agent.train()
+    for ep in range(a.epochs):
+        perm = torch.randperm(n)
+        ce_t = kl_t = agree = cnt = wsum = 0.0
+        for s in range(0, n, a.batch):
+            j = perm[s:s + a.batch]
+            lp = F.log_softmax(agent.actor(agent.encode(
+                X[j].to(dev).float().div_(255))), -1)
+            p0, w, act = P[j].to(dev), W[j].to(dev), A[j].clamp(min=0).to(dev)
+            ce = -(lp.gather(1, act[:, None])[:, 0] * w).sum() / max(
+                float(w.sum()), 1.0)
+            kl = (p0 * (torch.log(p0 + 1e-9) - lp)).sum(-1).mean()
+            loss = ce + a.kl_coef * kl
+            opt.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(params, 0.5)
+            opt.step()
+            ce_t += float(ce.detach()) * float(w.sum())
+            wsum += float(w.sum())
+            kl_t += float(kl.detach()) * len(j)
+            cnt += len(j)
+            o = O[j].to(dev)
+            agree += float((lp.argmax(-1) == act)[o].sum())
+        print(f"epoch {ep + 1}: CE {ce_t / max(wsum, 1):.3f}  KL(old || pi) "
+              f"{kl_t / cnt:.4f}  overrides now argmax "
+              f"{agree / max(int(O.sum()), 1):.2f}", flush=True)
+    ck = torch.load(a.policy, map_location="cpu", weights_only=False)
+    ck["agent"] = {k: v.cpu() for k, v in agent.state_dict().items()}
+    ck["config"] = dict(ck["config"], expert_iter=dict(
+        policy=a.policy, data=a.data, epochs=a.epochs, lr=a.lr, hard=True,
+        kl_coef=a.kl_coef, ce_agree=a.ce_agree))
+    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+    torch.save(ck, a.out)
+    print(f"wrote {a.out}", flush=True)
+
+
+def _qnet(dim: int) -> torch.nn.Module:
+    return torch.nn.Sequential(torch.nn.Linear(dim, 256), torch.nn.ReLU(),
+                               torch.nn.Linear(256, NA))
+
+
+def fitq(a) -> None:
+    """Can the network learn the search's action values? Fits an MLP on
+    the frozen policy features to A = Q - mean_a Q of the searched
+    states (`play --record`), held out by game file, and saves it for
+    `play --qhead`. The state's level is irrelevant to the choice, so
+    only the advantage is fitted."""
+    dev = torch.device(a.device)
+    torch.manual_seed(a.seed)
+    agent, cfg = load_pixel_agent(a.policy, dev)
+    agent.eval()
+    files = [f for d in a.data for f in
+             (sorted(glob.glob(f"{d}/*.npz")) if Path(d).is_dir() else [d])]
+    rng = np.random.default_rng(a.seed)
+    test = set(rng.choice(len(files), max(1, len(files) // 5),
+                          replace=False).tolist())
+    Z, A, L, B, T = [], [], [], [], []
+    for i, f in enumerate(files):
+        z = np.load(f)
+        if "Q" not in z.files:
+            continue
+        m = z["act"] >= 0
+        x = torch.from_numpy(z["x"][m])
+        with torch.no_grad():
+            for s in range(0, len(x), 256):
+                zz = agent.encode(x[s:s + 256].to(dev).float().div_(255))
+                Z.append(zz.cpu())
+        q = z["Q"][m]
+        A.append(q - q.mean(1, keepdims=True))
+        L.append(np.log(z["pi"][m] + 1e-9))
+        B.append(z["act"][m])
+        T.append(np.full(m.sum(), i in test))
+    Z = torch.cat(Z)
+    A, L, B, T = (np.concatenate(v) for v in (A, L, B, T))
+    tr, te = ~T, T
+    mu, sd = Z[tr].mean(0), Z[tr].std(0) + 1e-4
+    X = (Z - mu) / sd
+    At = torch.from_numpy(A)
+    net = _qnet(X.shape[1])
+    opt = torch.optim.Adam(net.parameters(), lr=1e-3, weight_decay=a.wd)
+    tri = np.where(tr)[0]
+    print(f"{len(files)} files, {len(A)} searched states "
+          f"({te.sum()} held out); A std {A.std():.3f}", flush=True)
+
+    def report(tag):
+        net.eval()
+        with torch.no_grad():
+            p = net(X[te]).numpy()
+        net.train()
+        y = A[te]
+        r2 = 1 - ((p - y) ** 2).mean() / y.var()
+        corr = np.mean([np.corrcoef(p[i], y[i])[0, 1] for i in
+                        range(len(y)) if y[i].std() > 1e-6])
+        best = np.argmax(L[te] + (y - y.max(1, keepdims=True)) / a.tau, 1)
+        pick = np.argmax(L[te] + (p - p.max(1, keepdims=True)) / a.tau, 1)
+        pol = L[te].argmax(1)
+        ov = best != pol
+        print(f"{tag}: R2 {r2:.3f}  per-state corr {corr:.3f}  "
+              f"picks search's action {np.mean(pick == best):.3f} "
+              f"(policy argmax {np.mean(pol == best):.3f}); on overrides "
+              f"{np.mean(pick[ov] == best[ov]):.3f} of {ov.sum()}", flush=True)
+
+    report("epoch 0")
+    for ep in range(a.epochs):
+        perm = rng.permutation(tri)
+        for s in range(0, len(perm), 256):
+            j = perm[s:s + 256]
+            loss = F.mse_loss(net(X[j]), At[j])
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+        if (ep + 1) % max(1, a.epochs // 5) == 0:
+            report(f"epoch {ep + 1}")
+    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+    torch.save(dict(state=net.state_dict(), mu=mu, sd=sd, dim=X.shape[1],
+                    policy=a.policy, data=a.data), a.out)
+    print(f"wrote {a.out}", flush=True)
+
+
 def main() -> None:
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
@@ -369,6 +577,11 @@ def main() -> None:
     d.add_argument("--batch", type=int, default=128)
     d.add_argument("--device", default="mps")
     d.add_argument("--seed", type=int, default=0)
+    d.add_argument("--hard", action="store_true",
+                   help="data from play --record: CE on overrides + KL anchor")
+    d.add_argument("--kl-coef", type=float, default=1.0)
+    d.add_argument("--ce-agree", type=float, default=0.0,
+                   help="CE weight on searched states that agreed")
     g = sub.add_parser("play", help="play full games with the search "
                        "as the player (does the search beat the policy?)")
     g.add_argument("policy")
@@ -383,11 +596,28 @@ def main() -> None:
     g.add_argument("--death-points", type=float, default=2300)
     g.add_argument("--tau", type=float, default=10.0)
     g.add_argument("--max-steps", type=int, default=6000)
+    g.add_argument("--danger", help="linear death probe (.pt): search "
+                   "only in states it flags")
+    g.add_argument("--danger-k", type=int, default=64)
+    g.add_argument("--danger-thr", type=float, default=0.4)
+    g.add_argument("--record", help="dir: save the player's states")
+    g.add_argument("--qhead", help="fitq head: use its Q instead of search")
+    g.add_argument("--anchor-every", type=int, default=32)
     g.add_argument("--seed", type=int, default=0)
+    f = sub.add_parser("fitq", help="fit a Q head on recorded searches")
+    f.add_argument("policy")
+    f.add_argument("--data", nargs="+", required=True)
+    f.add_argument("--out", required=True)
+    f.add_argument("--epochs", type=int, default=50)
+    f.add_argument("--wd", type=float, default=1e-3)
+    f.add_argument("--tau", type=float, default=10.0)
+    f.add_argument("--device", default="mps")
+    f.add_argument("--seed", type=int, default=0)
     a = p.parse_args()
     if a.cmd == "play":
         a.start_states, a.start_prob, a.rand_every = "", 0.0, 1
-    {"collect": collect, "distill": distill, "play": play}[a.cmd](a)
+    {"collect": collect, "distill": distill, "play": play,
+     "fitq": fitq}[a.cmd](a)
 
 
 if __name__ == "__main__":

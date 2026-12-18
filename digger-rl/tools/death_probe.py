@@ -166,6 +166,18 @@ def fit(a) -> None:
         p = lin(X[te].to(dev)).cpu().numpy()
     res["linear"] = [auc(Y[te, i], p[:, i]) for i in range(len(KS))]
     print("linear", res["linear"], flush=True)
+    if a.linear_out:
+        # danger gate for tools.expert_iter play --danger
+        pr = 1 / (1 + np.exp(-p))
+        print("p(die<=k) quantiles 50/75/90%: " + " ".join(
+            f"k={k}: " + "/".join(f"{x:.2f}" for x in
+                                  np.quantile(pr[:, i], [.5, .75, .9]))
+            for i, k in enumerate(KS)), flush=True)
+        torch.save(dict(mu=mu, sd=sd, w=lin.weight.detach().cpu(),
+                        b=lin.bias.detach().cpu(), ks=KS), a.linear_out)
+        print(f"saved {a.linear_out}")
+    if a.linear_only:
+        return
 
     # CNNs on frame stacks
     _, cfg = load_pixel_agent(a.policy, torch.device("cpu"))
@@ -250,6 +262,8 @@ def main() -> None:
     f.add_argument("--lr", type=float, default=3e-4)
     f.add_argument("--device", default="mps")
     f.add_argument("--seed", type=int, default=0)
+    f.add_argument("--linear-out", help="save the linear probe here")
+    f.add_argument("--linear-only", action="store_true")
     a = p.parse_args()
     collect(a) if a.cmd == "collect" else fit(a)
 

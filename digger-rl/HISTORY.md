@@ -1365,6 +1365,83 @@ labels per 75-minute round on 12 CPU workers.
   out, and the labels came from states the policy visits, not the ones
   the search player reaches.
 
+### 41. Searching only where the death probe sees danger plays better than searching everywhere (2026-12-13)
+
+The linear death probe of Lesson 39 (`death_probe fit --linear-out`,
+`data/probe/f8_linear.pt`) gates the search player: `expert_iter play
+--every 4 --danger ... --danger-thr T` searches every 4 steps, but only
+where p(die within 64 steps) > T. 24 fresh games each:
+
+| Player | Score | Life | Level | Searches / game | Overrides |
+|---|---:|---:|---:|---:|---:|
+| policy alone (36 games) | 6397 +- 286 | 324 +- 10 | 1.8 | 0 | - |
+| search every 8 steps (12 games) | 6729 +- 500 | 424 +- 25 | 1.8 | 159 | 10% |
+| **gated, T 0.4 (~top 25% of states)** | **7972 +- 315** | **453 +- 15** | 2.0 | 123 | 18% |
+| gated, T 0.68 (~top 10%) | 6484 +- 352 | 346 +- 19 | 1.8 | 41 | 25% |
+
+- At T 0.4: +40% life *and* +25% score over the policy alone, with
+  fewer searches than searching every 8 steps. Dense search in danger
+  beats sparse search everywhere; safe states gain nothing from it.
+- At T 0.68 it searches too late: most of the gain is gone. The
+  choices that matter come before the probe is sure.
+
+### 42. Distilling the gated search player's overrides does not transfer either (2026-12-13)
+
+`expert_iter play --record`: 48 games of the T 0.4 player (seed 3:
+7780 +- 204, life 454 +- 11, so Lesson 41 repeats), keeping every
+searched state with its chosen action plus 1 in 32 other states:
+7675 states, 5814 searched, 1013 overrides. `distill --hard`: CE on
+the overrides + KL(pi_old || pi) on all states, 3 epochs from
+`scratch_f8`. Same 40 sampled games (seed 99):
+
+| Policy | Sampled | Life | Overrides now argmax (train) |
+|---|---:|---:|---:|
+| `scratch_f8` | 7123 | 349 | 0 |
+| hard, lr 3e-5 | 6606 +- 267 | 341 | 0.17 |
+| hard, lr 1e-4 | 6379 +- 278 | 334 | 0.31 |
+
+- The search player's lead (+130 steps, +1500 points) does not survive
+  distillation. The network fits few of the 1013 overrides (CE ~1.4
+  on 6 actions), and the more it fits, the worse it plays: the
+  overrides look like pixel-level noise unless the search is there to
+  hold the choice for 4 steps and re-check it 4 steps later.
+- ~1000 overrides per 2 hours of 12 CPU workers is far from the
+  millions of steps PPO learns from. Search is a test-time player
+  here, not yet a teacher.
+
+### 43. The search's action values are not predictable from the policy's features (2026-12-16)
+
+`play --record` now keeps Q and the death rate of every searched
+state. 72 more games of the T 0.4 player (seed 4): 8193 +- 140, life
+488 +- 12 (third repeat of Lesson 41), 9677 searched states, 1759
+overrides. `expert_iter fitq`: an MLP (256 hidden) on the frozen
+policy features fits A = Q - mean_a Q, 14 files held out (1776
+states, 354 overrides):
+
+| Epoch | R2 | Per-state corr | Picks search's action | On overrides |
+|---:|---:|---:|---:|---:|
+| 0 | -0.02 | -0.01 | 0.799 (policy argmax 0.801) | 0.008 |
+| 10 (best) | 0.04 | 0.09 | 0.788 | 0.062 |
+| 50 | -0.08 | 0.07 | 0.768 | 0.093 |
+
+Played in place of the search (`play --qhead`, same gate, its mode
+held 4 steps; 36 games, seed 5): 7090 +- 246, life 358 +- 11, against
+the policy's 6397 / 324 and the search's 7972-8193 / 453-488. The
+small gain is what holding a near-argmax action for 4 steps in danger
+buys, not the head (it agrees with the policy 98% of the time).
+
+- With Lessons 40 and 42, three ways of moving the search into the
+  network (soft KL, hard CE on overrides, value regression) all fail,
+  and here the reason is visible: what makes one action better than
+  another in the search is not in the policy's features.
+- Likely reason: the emulator is deterministic and the snapshot holds
+  the game's RNG, so the rollouts see the *actual* future (where
+  monsters turn, when the next one spawns), which the screen does not
+  show. The death probe tops out at ~0.9 AUC for the same reason. The
+  search's edge is partly clairvoyance, which no policy can learn.
+  Test: rerun the search player with the RNG reseeded in each rollout;
+  whatever gain survives is the learnable part.
+
 ## Lessons ported from ../snake (2026-08-31)
 
 The snake project ran the same recipe on a much cheaper simulator and
