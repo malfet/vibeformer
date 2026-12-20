@@ -518,3 +518,6 @@ Sure, commit changes lessons and let's try reseed rng, and may be try slightly d
 Looks like it finished
 Sure, let's try both approaches. And if you have a better checkpoint than the ones currently committed let's add it
 Commit changes and let's give other model architecture a try. And are you using 8 steps or 4 steps look ahead?
+So what's the progress?
+Is everything finished now? Give me summary of various attempts throughout last week?
+And push the commits
