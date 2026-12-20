@@ -1542,6 +1542,44 @@ non-reseeded games of Lesson 43 (12596 states).
   Code removed after this lesson (kept in 429e3b3).
 - No new checkpoint: nothing beat `scratch_f8` on both sampled and greedy.
 
+### 48. A self-attention head learns no better; width 2 learns worse (2026-12-19/21)
+
+From scratch with the `scratch_mem8` recipe (Lesson 33: 8 frames, 20M,
+`logs/run_arch.sh`), one change each:
+- `impala_attn`: the IMPALA stages, then every cell of the 16x16 map
+  becomes a token (1x1 conv to 64-d plus a learned position), 2
+  pre-norm self-attention blocks (4 heads), mean and max pool, FC 256.
+  221k params against pool8's 627k. The idea: danger is relational
+  (digger vs monster vs bag), and attention relates any two cells directly.
+- `impala_pool8 --encoder-width 2`: 2.5M params, capacity alone.
+
+Then `attn` continued exactly as mem8 was continued into `scratch_f8_lv`
+(50% fresh level starts, 20M, `logs/run_attn_lv.sh`). Each table is one
+evaluation batch:
+
+| Policy | Frames | Sampled | Greedy | Life (s / g) | L1 done s / g |
+|---|---:|---:|---:|---:|---:|
+| `scratch_mem8` | 20M | 5272 +- 183 | 5456 +- 168 | 293 / 332 | 36/40 / 29/30 |
+| attn | 20M | 4148 +- 157 | 4836 +- 242 | 253 / 306 | 3/40 / 5/30 |
+| width 2 | 20M | 2131 +- 63 | 2224 +- 118 | 194 / 209 | 0/40 / 1/30 |
+
+| Policy | Frames | Sampled | Greedy | Life (s / g) | L1 done s / g |
+|---|---:|---:|---:|---:|---:|
+| `scratch_f8_lv` | 40M | 5031 +- 268 | 5682 +- 251 | 298 / 322 | 30/40 / 28/30 |
+| attn_lv | 40M | 3812 +- 113 | 4402 +- 193 | 232 / 297 | 0/40 / 5/30 |
+
+- Per-life training return (ep_end, 2M windows) had attention ahead
+  from 10M to 19M (26.4 vs 19.2 at 18-20M), until mem8 learned to
+  finish level 1 at ~19M and jumped to ~38. Attention never did, even
+  with 20M more frames on level starts: it farms points but does not
+  clear the last emeralds, and its lives are shorter.
+- The `avg_ret` column of the `upd` lines lags and mixes old episodes:
+  compare runs on ep_end returns.
+- Width 2 is behind from the start: capacity is not what is missing,
+  consistent with Lesson 43. Neither architecture puts what the search
+  sees into the features.
+- Code removed after this lesson (kept in the commit that adds it).
+
 ## Lessons ported from ../snake (2026-08-31)
 
 The snake project ran the same recipe on a much cheaper simulator and
