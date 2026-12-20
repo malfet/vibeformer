@@ -1578,7 +1578,7 @@ evaluation batch:
 - Width 2 is behind from the start: capacity is not what is missing,
   consistent with Lesson 43. Neither architecture puts what the search
   sees into the features.
-- Code removed after this lesson (kept in the commit that adds it).
+- Code removed after this lesson (kept in 14df578).
 
 ## Lessons ported from ../snake (2026-08-31)
 

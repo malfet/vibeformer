@@ -500,32 +500,6 @@ class _ResBlock(nn.Module):
         return x + self.c2(F.relu(self.c1(F.relu(x))))
 
 
-class _AttnPool(nn.Module):
-    """Head for the IMPALA stages: every cell of the last feature map
-    (16x16 at 128 px) becomes a token with a learned position embedding,
-    `layers` self-attention blocks let each cell look at every other
-    (digger vs monster vs bag, wherever they are), then mean- and
-    max-pool. Relational inductive bias (Zambaldi et al. 2018) in place
-    of the per-position FC."""
-
-    def __init__(self, ch: int, hw: tuple[int, int], d: int = 64,
-                 heads: int = 4, layers: int = 2):
-        super().__init__()
-        self.proj = nn.Conv2d(ch, d, 1)
-        self.pos = nn.Parameter(torch.randn(1, hw[0] * hw[1], d) * 0.02)
-        block = nn.TransformerEncoderLayer(
-            d, heads, dim_feedforward=2 * d, dropout=0.0,
-            batch_first=True, norm_first=True)
-        self.blocks = nn.TransformerEncoder(block, layers,
-                                            enable_nested_tensor=False)
-        self.norm = nn.LayerNorm(d)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        t = self.proj(F.relu(x)).flatten(2).transpose(1, 2) + self.pos
-        t = self.norm(self.blocks(t))
-        return torch.cat([t.mean(1), t.amax(1)], 1)
-
-
 class _CoordPool(nn.Module):
     """Head for the IMPALA stages without a per-position FC: append
     x / y coordinate planes to the feature map, mix with a 3x3 conv, then
@@ -558,8 +532,7 @@ def _impala_cnn(in_channels: int, width: int, fc: int,
       fc     flatten -> linear (16x16 grid at 128 px: 2.1M weights)
       pool8  one more max-pool to 8x8 first (0.5M weights)
       coord  _CoordPool: coordinates + shared conv + global pooling
-             (no per-position weights)
-      attn   _AttnPool: self-attention over the cells + pooling"""
+             (no per-position weights)"""
     layers: list[nn.Module] = []
     h, w = in_hw
     ch_in = in_channels
@@ -569,10 +542,6 @@ def _impala_cnn(in_channels: int, width: int, fc: int,
                    _ResBlock(ch), _ResBlock(ch)]
         h, w = (h + 1) // 2, (w + 1) // 2
         ch_in = ch
-    if head == "attn":
-        layers += [_AttnPool(ch_in, (h, w)),
-                   layer_init(nn.Linear(2 * 64, fc)), nn.ReLU()]
-        return nn.Sequential(*layers)
     if head == "coord":
         pool = 2 * ch_in * 2
         layers += [_CoordPool(ch_in, 2 * ch_in),
@@ -610,7 +579,7 @@ class Agent(nn.Module):
         if arch.startswith("impala"):
             fc = 256 * width
             head = {"impala": "fc", "impala_pool8": "pool8",
-                    "impala_coord": "coord", "impala_attn": "attn"}[arch]
+                    "impala_coord": "coord"}[arch]
 
             def make():
                 return _impala_cnn(in_channels, width, fc, in_hw, head)
@@ -1110,7 +1079,7 @@ def parse_args() -> Config:
     p.add_argument("--dagger-epochs", type=int, default=Config.dagger_epochs,
                    help="CE epochs per DAGGER iter on the aggregated set.")
     p.add_argument("--arch", choices=("nature", "impala", "impala_pool8",
-                                      "impala_coord", "impala_attn"),
+                                      "impala_coord"),
                    default=Config.arch, help="pixel encoder")
     p.add_argument("--aug-shift", type=int, default=Config.aug_shift,
                    help="BC: shift each training sample by up to N px "
