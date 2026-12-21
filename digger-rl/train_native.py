@@ -52,10 +52,19 @@ def encoder(arch: str, in_ch: int, hw: tuple[int, int], width: int = 1,
     """impala_s2: stride-2 4x4 stem, then three IMPALA stages (conv,
     maxpool/2, one res block) and a per-position FC on the last map.
     pool8: train_pixel's impala_pool8 (three stages of two res blocks, one
-    more maxpool, FC) for small inputs."""
+    more maxpool, FC) for small inputs. nature: DQN's NatureCNN."""
     h, w = hw
     layers: list[nn.Module] = []
     c = in_ch
+    if arch == "nature":          # DQN's NatureCNN (8x8/4, 4x4/2, 3x3/1)
+        for co, k, st in ((32 * width, 8, 4), (64 * width, 4, 2),
+                          (64 * width, 3, 1)):
+            layers += [nn.Conv2d(c, co, k, stride=st), nn.ReLU()]
+            h, w, c = (h - k) // st + 1, (w - k) // st + 1, co
+        lin = nn.Linear(c * h * w, fc)
+        nn.init.orthogonal_(lin.weight, np.sqrt(2))
+        nn.init.zeros_(lin.bias)
+        return nn.Sequential(*layers, nn.Flatten(), lin, nn.ReLU())
     if arch == "impala_s2":
         layers += [nn.Conv2d(in_ch, 16 * width, 4, stride=2, padding=1),
                    nn.ReLU()]
@@ -108,6 +117,7 @@ class Config:
     threads: int = 10
     down: int = 2                 # 320x200 / down
     stack: int = 4
+    offsets: str = ""             # e.g. "0,1,2,3,6,10,16,24" (overrides stack)
     skip: int = 1
     obs: str = "native"           # native: C-side gray stack at 320x200/down;
                                   # px128: DOSBox-style 128x128 RGB stack
@@ -152,48 +162,64 @@ def parse() -> Config:
 
 
 class ObsPipe:
-    """Observation as the policy sees it. `native` passes the C-side stack
-    through; `px128` reproduces train_pixel.py's input (each frame area-
-    resized to 128x128 RGB, `stack` frames) from raw 320x200 RGB frames,
-    on the device."""
+    """Observation as the policy sees it. `native` with no `offsets` passes
+    the C-side stack through. Otherwise frames come one at a time from the
+    env (gray 320x200/down, or for `px128` 320x200 RGB area-resized to
+    128x128 as train_pixel.py does) and are stacked here, on the device,
+    at `offsets` (0 = newest; default the last `stack`), oldest first,
+    refilled with the new frame where an episode ended."""
 
     def __init__(self, cfg: "Config", dev: torch.device):
-        self.mode, self.dev, self.k = cfg.obs, dev, cfg.stack
-        self.stack = None
+        self.mode, self.dev = cfg.obs, dev
+        offs = [int(o) for o in cfg.offsets.split(",") if o.strip()]
+        self.offs = sorted(set(offs) if offs else range(cfg.stack),
+                           reverse=True)
+        self.span = self.offs[0] + 1
+        self.passthrough = self.mode == "native" and not offs
+        self.hist = None
 
     def env_kwargs(self, cfg: "Config") -> dict:
         if self.mode == "px128":
             return dict(stack=1, down=1, rgb=True)
-        return dict(stack=cfg.stack, down=cfg.down, rgb=False)
+        if self.passthrough:
+            return dict(stack=cfg.stack, down=cfg.down, rgb=False)
+        return dict(stack=1, down=cfg.down, rgb=False)
 
     def shape(self, env_shape) -> tuple:
         if self.mode == "px128":
-            return (3 * self.k, 128, 128)
-        return tuple(env_shape)
+            return (3 * len(self.offs), 128, 128)
+        if self.passthrough:
+            return tuple(env_shape)
+        return (len(self.offs), *env_shape[-2:])
 
     def _frame(self, raw: np.ndarray) -> torch.Tensor:
+        if self.mode != "px128":
+            return torch.from_numpy(raw).to(self.dev)      # (N, 1, H, W)
         # area resize on the CPU: MPS lacks non-integer adaptive pooling
         t = F.interpolate(torch.from_numpy(raw).float(), size=(128, 128),
                           mode="area")
         return t.round().clamp(0, 255).to(torch.uint8).to(self.dev)
 
+    def _stacked(self) -> torch.Tensor:
+        return torch.cat([self.hist[:, self.span - 1 - o]
+                          for o in self.offs], 1)
+
     def reset(self, raw: np.ndarray) -> torch.Tensor:
-        if self.mode != "px128":
+        if self.passthrough:
             return torch.from_numpy(raw).to(self.dev)
         f = self._frame(raw)
-        self.stack = f.repeat(1, self.k, 1, 1)
-        return self.stack
+        self.hist = f[:, None].repeat(1, self.span, 1, 1, 1)
+        return self._stacked()
 
     def step(self, raw: np.ndarray, done: np.ndarray) -> torch.Tensor:
-        if self.mode != "px128":
+        if self.passthrough:
             return torch.from_numpy(raw).to(self.dev)
         f = self._frame(raw)
-        st = torch.cat([self.stack[:, 3:], f], 1)
+        self.hist = torch.cat([self.hist[:, 1:], f[:, None]], 1)
         if done.any():
             d = torch.from_numpy(done).to(self.dev)
-            st[d] = f[d].repeat(1, self.k, 1, 1)
-        self.stack = st
-        return st
+            self.hist[d] = f[d][:, None].repeat(1, self.span, 1, 1, 1)
+        return self._stacked()
 
 
 def device() -> torch.device:
@@ -227,7 +253,7 @@ def evaluate(agent: Agent, cfg: Config, games: int, greedy: bool,
         else:
             a = Categorical(logits=logits).sample()
         raw, r, d, info = env.step(a.cpu().numpy())
-        obs = pipe.step(raw, d)
+        obs = pipe.step(raw, d | info["death"])   # refill each life, as in training
         t += 1
         live = ~done_games
         for i in np.nonzero(live & info["death"])[0]:

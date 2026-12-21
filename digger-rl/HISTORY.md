@@ -1769,6 +1769,43 @@ each:
   20M steps, is 55% of `scratch_f8`'s 6311 on the same game, though
   above `scratch_f4`'s 2899 there.
 
+### 50. Distilling scratch_f8 into other networks: width, not the 80x50 input, limits the cheap one (2026-12-21)
+
+Can a network mimic a policy known to be good, apart from whether RL
+finds it? `tools/distill_native.py` distils `scratch_f8` into a
+`train_native.py` student on the native game, DAgger-style: 64 games
+in lockstep at one tick per step, the teacher on its DOSBox-style
+input, the student on its own input of the same screen (checked equal
+pixel for pixel to `NativeVecEnv`'s), beta (P(teacher acts)) 1 -> 0
+over 6 rounds, every state labelled with the teacher's distribution
+and value, KL(teacher || student) + 0.5 x value MSE on a 200k FIFO
+buffer. 60 rounds x 64 games x 256 steps = ~1M labelled states each
+(`logs/run_distill1.sh`). Agreement and KL are measured on each round's
+fresh states before training on them; 100-game evals with
+`train_native.py eval`.
+
+| student | input | params | agree / KL (end) | sampled | greedy | time |
+|---|---|---:|---:|---:|---:|---:|
+| `scratch_f8` (teacher, native, Lesson 49) | 128x128 RGB x 8 | | | 6311 +- 172 | 7023 +- 136 | |
+| impala_s2 | 80x50 gray x 8 | 226k | 75% / 0.38 | 2099 +- 69 | 2934 +- 49 | 22 min |
+| impala_s2 width 2 | 80x50 gray x 8 | 565k | 88% / 0.13 | 4413 +- 157 | 5815 +- 144 | 25 min |
+| NatureCNN | 160x100 gray x 8 | 2.4M | 85% / 0.19 | 4719 +- 154 | **6210 +- 145** | 22 min |
+| impala_pool8 (teacher's net, native colours) | 128x128 RGB x 8 | 627k | 89% / 0.11 | 4526 +- 147 | 5215 +- 171 | 95 min |
+
+- **Every student but the narrow impala_s2 gets 75-88% of the teacher's
+  greedy score from ~1M labelled states, in under half an hour**, above
+  every native RL run (best 3495 after 20M steps, Lesson 49).
+- **The cheap setup's limit is width, not resolution**: the same 80x50
+  input with twice the channels goes from 2934 to 5815 greedy and from
+  75% to 88% agreement. The narrow impala_s2 was still improving at 1M
+  states, the others had nearly flattened.
+- Greedy beats sampled by 20-30% for every student (the teacher: 11%):
+  the students' distributions are flatter than the teacher's where it
+  matters; the residual KL sits in the decisive states.
+- The students are `train_native.py` checkpoints, so the next step is
+  PPO from them (`--load`): distil, then improve with RL on the fast
+  game.
+
 ## Lessons ported from ../snake (2026-08-31)
 
 The snake project ran the same recipe on a much cheaper simulator and
