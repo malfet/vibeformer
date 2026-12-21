@@ -521,3 +521,4 @@ Commit changes and let's give other model architecture a try. And are you using 
 So what's the progress?
 Is everything finished now? Give me summary of various attempts throughout last week?
 And push the commits
+push
