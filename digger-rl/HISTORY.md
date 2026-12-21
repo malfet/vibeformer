@@ -1732,6 +1732,43 @@ steps in 5.5 h). Evals on 64 sampled games, the final one on 100:
   in Lessons 30-48 reported. Those verdicts need replicating at several
   seeds, which the native env now makes affordable.
 
+**Yardstick: the DOSBox checkpoints on the native game**
+(`tools/native_yardstick.py`). It feeds a `train_pixel` checkpoint its
+own input: the 640x400 screen in DOSBox's colours (the VGA DAC expands
+128 to 130, 64 to 65), area-resized and truncated as `preprocess_uint8`
+does, the checkpoint's frame offsets, and the stack refilled after each
+death. Preprocessed native and DOSBox frames agree on 99.2% of pixels
+(the rest are moving sprites). Full 3-life games from level 1, 100
+each:
+
+| policy | ticks / step | sampled | greedy | life (steps, s / g) | L1 done (s / g) |
+|---|---:|---:|---:|---:|---:|
+| `scratch_f8` on DOSBox (Lesson 46) | - | 6516 +- 224 | 7298 +- 243 | 321 / 346 | 34/40 / 27/30 |
+| `scratch_f8` native | 1.0 | 6311 +- 172 | 7023 +- 136 | 334 / 363 | 86 / 95 |
+| `scratch_f8` native | 0.855 | 4955 +- 188 | 5510 +- 176 | 350 / 378 | 78 / 94 |
+| `scratch_f8` native | 0.75 | 4467 +- 174 | | 375 | 67 |
+| `scratch_f8` native, original RNG (`randv` = 0 each life) | 0.855 | 5082 +- 195 | | 368 | |
+| `scratch_f4` (`scratch1`) on DOSBox (Lesson 33) | - | 4885 | 5499 | 267 / 289 | |
+| `scratch_f4` native | 1.0 | 2899 +- 151 | 2512 +- 133 | 263 / 249 | 46 / 33 |
+| `rep1` (native-trained, 5M) | 1 | 3017 +- 109 | 3065 | 339 (ticks) | 1 |
+| `scale1` best seed (native-trained, 20M) | 1 | 3495 +- 73 | | 361 (ticks) | 17 |
+
+- **One game tick per DOSBox agent step** is the mapping that reproduces
+  `scratch_f8`: score, life length and level-1 completion all match
+  DOSBox within noise. With 0.855 ticks per step (about 15% of steps
+  repeat a frame) it loses 20%. Whether monsters reseed each life makes
+  no difference.
+- **`scratch_f8` transfers; `scratch_f4` does not**: it keeps its life
+  length but loses 40% of its score, at either ratio. It lands where
+  `rep1`, its native replica, ended (2899 vs 3017). So `rep1` did match
+  `scratch1`, measured on the same game; `scratch1`'s 4885 comes from
+  something on DOSBox that the native game does not reproduce and that
+  `scratch_f8` (trained longer, with level starts) does not rely on.
+  Not found yet.
+- **No native-trained run beats `scratch_f8`**: the best, 3495 after
+  20M steps, is 55% of `scratch_f8`'s 6311 on the same game, though
+  above `scratch_f4`'s 2899 there.
+
 ## Lessons ported from ../snake (2026-08-31)
 
 The snake project ran the same recipe on a much cheaper simulator and

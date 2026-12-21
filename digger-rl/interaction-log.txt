@@ -527,3 +527,5 @@ Let's look at the history and figure out what might be missing in all those atte
 
 Can you try prototyping the 1, but using sobomax digger sources to build headless environment and try training at scale
 Can you turn native into a submodule  or a script that checks out repo + patch. Then commit. But have you find an approach that would have beat scratch_f8?
+Sure
+Yes, start the training, but also update torch version in venv to 2.16. Also, can you think of some sort of transfer learning scripts when one tries to teach behaviors from scratch_f8 to other network architectures? To see if they are capable of mimicking/memorizing
