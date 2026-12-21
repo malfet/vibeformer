@@ -1806,6 +1806,35 @@ fresh states before training on them; 100-game evals with
   PPO from them (`--load`): distil, then improve with RL on the fast
   game.
 
+### 51. scratch_f8's recipe on the native game: level starts help, 8 frames do not (2026-12-21)
+
+`logs/run_native_f8recipe.sh`, 4 seeds in parallel, impala_s2 on 80x50
+gray (width 1), `scale1`'s PPO settings. A: from scratch with 8 frames
+at 0,1,2,3,6,10,16,24 (`--offsets`), 15M steps. B: from A's best-by-eval
+checkpoint (the last one, for every seed), 30% of games start at a
+random fresh level 2-10, lr 1.5e-4, ent 0.003 -> 0.002, 10M steps.
+Evals are full games from level 1, 64 games, the last 100:
+
+| seed | A 15M | B 2.5M | B 5M | B 7.5M | B 10M sampled (100) | greedy | life (ticks) | mean level (s) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2836 | 1726 | 1077 | 2585 | 3053 +- 44 | 3137 | 231 | 1.00 |
+| 2 | 2641 | 1887 | 2913 | 3535 | 3892 +- 59 | 3944 | 287 | 1.01 |
+| 3 | 3612 | 1679 | 3419 | 4016 | **4662 +- 127** | 4618 | 413 | 1.03 |
+| 4 | 3271 | 2642 | 3189 | 3512 | 3923 +- 64 | 3992 | 371 | 1.18 |
+
+- **8 frames change nothing**: A's 15M evals average 3090 vs 3059 for
+  `scale1`'s 4 frames, same plateau, same late jump.
+- **Level starts help**: every seed dips for the first ~2.5M steps (as
+  `scratch_f8_lv` did on DOSBox) and then passes where it started, +27%
+  on average (3090 -> 3883). Seed 3, 4662, is the best native-trained
+  policy so far, at 74% of `scratch_f8`'s 6311 on the same game.
+- But they score it differently: lives of 230-410 ticks, yet the mean
+  level is 1.0-1.2. They stay on level 1 farming bags and monsters
+  rather than clearing it, where `scratch_f8` finishes level 1 in 86%
+  of games. Lesson 50's width-1 student, at 42% of `scratch_f8`'s
+  greedy score, says this network cannot represent `scratch_f8`'s
+  policy anyway; width 2 could (83%).
+
 ## Lessons ported from ../snake (2026-08-31)
 
 The snake project ran the same recipe on a much cheaper simulator and
