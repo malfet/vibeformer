@@ -1580,6 +1580,158 @@ evaluation batch:
   sees into the features.
 - Code removed after this lesson (kept in 14df578).
 
+### 49. A native headless game: the environment is no longer the bottleneck (2026-12-20)
+
+Lessons 33-48 varied the reward, the imitation target and the network,
+but every run was 5-15M agent steps, single-seeded, and every search
+label cost 0.4 s. The DOSBox core gives ~1000 frames/s (~290 agent
+steps/s on all cores), so a 20M-frame from-scratch run took ~5 hours.
+`native/` now builds the game itself from the Digger Remastered C
+sources (~/git/sobomax/digger, the same code as `DIGGER.EXE`) with a
+headless platform layer, and `digger_native.py` drives it:
+
+- **Control inversion.** The game's own loop (`main.c game()`) runs on a
+  ucontext coroutine; `gethrt()`, called once per game tick from
+  `newframe()`, yields back to the host. One call = one game tick
+  (~15 Hz; a DOSBox agent step of 4 video frames was ~0.85 tick).
+- **Headless platform.** A 640x400 indexed framebuffer with the same 2x
+  layout as `sdl_vid.c` (drawing is game logic: `vgagetpix` decides
+  bullet and bag collisions), keys held as a bitmask, sound, recording
+  and network play stubbed out (`soundackready` is always true, so the
+  death sequence does not wait for the dirge; `musicflag` stays on for
+  the 60-tick tombstone, as in DOSBox).
+- **Randomness.** The game sets `randv = 0` at every life start; the
+  hook on `recputrand` reseeds it per life from the env's seed
+  (`rng=False` keeps the original: a fixed key sequence replays exactly).
+- **Many games per process.** All state is in C globals, so each env is
+  its own `dlopen`ed copy of `libdigger_core.dylib`. `native/vec.c` steps
+  N copies on a thread pool and does frame skip, frame stacking,
+  palette-gray or RGB box downsampling, death onset, episodic life
+  (skipping the ~90 input-ignored death ticks) and auto-reset (optionally
+  at a random level start) in C.
+- **Exact snapshots.** Game heap allocations go to an arena in the
+  library's own `__DATA` segment, and the coroutine stack lives there too,
+  so `dg_save` / `dg_load` are a memcpy of that segment (640 KB, save +
+  load 19 us). Restore-and-replay is byte-identical, including after the
+  game has ended. Restores are valid into the same loaded copy only.
+- **Symbolic state.** `NativeGame.state()` builds the same `GameState`
+  as `extract_state_ram`, so the heuristic teacher runs unchanged.
+
+Throughput, random actions, 160x100 gray x 4 frames rendered every step:
+
+| | Agent steps/s |
+|---|---:|
+| DOSBox, all cores (Lesson 29) | ~290 |
+| native, 1 thread | 17,800 |
+| native, 64 envs / 8 threads | 97,600 |
+| native, 256 envs / 10 threads | 113,000 |
+
+**Fidelity.** The level layouts, backgrounds (levels 1-10) and sprites
+render as in DOSBox, and a random policy lives ~110 ticks (DOSBox ~96
+agent steps). The v6.4 teacher on native state (`tools/native_teacher.py`,
+100 games): 2219 +- 116, life 250 ticks, level 1 cleared 100/100 but
+never without dying. DOSBox (Lesson 19): 3269, 290 agent steps (~245
+ticks), 20/20, 13/20 clean. The difference is one deterministic death:
+the teacher's first life always ends 77 steps in, crushed by the bag it
+digs under in column 4. That holds with 0-30 no-op ticks before it
+starts, so it is not monster timing; the under-bag transit rule was
+tuned on DOSBox's 0.85-tick steps. Later lives match DOSBox. A from-scratch
+replication of `px128_ppo_scratch1` on native (`logs/run_native_rep1.sh`:
+the same impala_pool8, 128x128 RGB x 4, 8 envs x 128 steps, 4 epochs,
+schedules) tracks the DOSBox curve per agent step:
+
+| Agent steps | DOSBox `scratch1` (points / life) | native `rep1` |
+|---:|---:|---:|
+| 183k | 175 | 161 |
+| 409k | 265 | 290 |
+| ~1M | 415 | 214-363 |
+| 1.8-2.0M | 640 | 450-500 |
+| 2.46M | 1040 (learns to clear level 1) | ~490, not yet |
+| 4.1M | | 826 |
+| 5M | 1640 (eval 4885) | 965 (eval 3017 +- 109, 100 games; clears level 1 in 1/100) |
+
+Evaluated on 64 sampled games at 1.25M steps, `rep1` scores 1543 +- 28;
+DOSBox `scratch1` had 1498 at 1.5M. The curves agree until `scratch1`
+learned to finish level 1 at ~2.4M; `rep1` never did within 5M. It kept
+improving at the plateau instead (3017 per game, lives of 339 ticks),
+about where `g995` and `skip8` ended on DOSBox (see below on how
+seed-dependent that jump is).
+
+**The network is now the bottleneck.** That recipe is GPU-bound at ~320
+steps/s on native too (the IMPALA stack on 128x128 trains at ~2,200
+samples/s on the M4 Pro). Training-time encoders measured on MPS (fwd +
+bwd, samples/s): impala_pool8 at 128x128 RGB 2.2k, at 160x100 gray 2.2k,
+impala_s2 (stride-2 4x4 stem, one res block per stage) at 160x100 7.9k,
+at 80x50 28.6k, NatureCNN at 160x100 13.7k. `train_native.py` is a lean
+PPO for the native env (`--obs native`: the C-side gray stack at
+320x200/`--down`; `--obs px128`: train_pixel's input).
+
+| Run | Input / net | Batch | Opt. steps / sample | Steps/s | Result |
+|---|---|---|---:|---:|---|
+| pilot 1 | 80x50 gray, impala_s2 | 256 x 32, mb 2048, 3 ep | 1/683 | 8,100 | 1718 / game at 10M, L1 never cleared |
+| pilot 2 | same | 256 x 32, mb 512, 4 ep | 1/128 | 5,750 | 2217 at 15M (eval), plateau, L1 never cleared |
+| `long1` | same | 64 x 128, mb 256, 4 ep | 1/64 | 2,400* | stalled at 300-370 points / life from 1.5M to 3.4M, entropy stuck at 1.3-1.4, clip fraction 0.2-0.26; stopped |
+| `abl_d4` | same | 8 x 128, mb 256, 4 ep (`rep1`'s) | 1/64 | 840* | 1637 at 1.25M, 1564 at 2.5M, 1870 at 3.75M |
+| `abl_d2` | 160x100 gray, impala_s2 | same | 1/64 | 600* | 1684 at 1.25M; 400-500 points / life to 3.4M; stopped |
+
+\* sharing the GPU with `rep1` and each other.
+
+- Large batches waste the cheap samples: pilot 2 needed ~7x more agent
+  steps than DOSBox `scratch1` for the same per-life return, so its
+  wall-clock gain over the old pipeline was only ~3.5x. Sample
+  efficiency per gradient step, not samples, is what the GPU buys.
+- `long1` had `rep1`'s optimizer steps per sample but 8x the samples
+  per update, so 8x the optimizer steps between rollouts: the policy
+  moved too far each update (clip fraction twice `rep1`'s) and stopped
+  improving. The number of envs is not a free knob here.
+- **The cheap input is not what limits learning.** With `rep1`'s PPO
+  settings, impala_s2 on 80x50 palette gray learns as fast per agent
+  step as impala_pool8 on 128x128 RGB (evals 1637 vs 1543 at 1.25M) on a
+  network 13x cheaper to train. 160x100 is no better than 80x50.
+- **None of the native runs learned to finish level 1 within 5M steps.**
+  They farm: `abl_d4` at 2.5M eats only 3-10 of level 1's emeralds per
+  game, none at all after its first life, and scores from gold (500 a
+  bag, 10 reward units) and kills; an emerald pays 0.5. Among the DOSBox
+  from-scratch runs, `scratch1` and `mem8` made the level-1 jump within
+  budget, `g995`, `skip8` and `attn` mostly did not (Lessons 33, 45, 48),
+  so with one seed per arm a run that misses it says little. The
+  teacher clears level 1 natively in 100/100 games, so the level is
+  clearable. `logs/run_native_scale1.sh` runs 2 seeds x gamma
+  0.99 / 0.995 for 20M steps each, in parallel, to measure this.
+
+**Four seeds at 20M steps** (`scale1`: impala_s2, 80x50 gray, `rep1`'s
+PPO settings; four runs share the GPU at ~1,000 steps/s each, 80M agent
+steps in 5.5 h). Evals on 64 sampled games, the final one on 100:
+
+| run | 5M | 10M | 12.5M | 15M | 17.5M | 20M (100 games) | reaches level 2 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| gamma 0.99, seed 1 | 1574 | 2030 | 1844 | 3077 | 2568 | 3495 +- 73 | 17% |
+| gamma 0.99, seed 2 | 2022 | 1607 | 1837 | 2857 | 1755 | 3367 +- 56 | 1% |
+| gamma 0.995, seed 1 | 1484 | 1728 | 1987 | 3296 | **299** | 1622 +- 27 | 0% |
+| gamma 0.995, seed 2 | 1546 | 1017 | 1406 | 3007 | 2521 | 3483 +- 94 | 4% |
+
+- All four seeds leave the farming plateau between 12.5M and 15M steps:
+  3000-3500 per game, lives of 300-370 ticks, the first clean level-1
+  clears. That is 5-6x the steps DOSBox `scratch1` needed for its jump,
+  and none reaches `scratch1`'s 4885 (one seed, 5M steps). But the
+  cheap input trains ~3.5x faster per step than `rep1`'s, so in wall
+  time the two recipes are about even, and four seeds run at once.
+- **gamma makes no difference at this sample size**: the 0.99 and 0.995
+  seeds lie within each other's spread at every eval.
+- **A seed can collapse late.** gamma 0.995 seed 1 went from 1200 to 100
+  per life within ~80k steps at 17.4M. Per-update KL stayed ~0.001 and
+  the clip fraction under 0.1, so this was not one bad update. After the
+  collapse every death in the probes is on the top row (y=18), 160-190
+  ticks into a life, after eating 0-5 emeralds: the policy runs up to
+  the top tunnel and waits for the monsters. By 20M it had partly
+  recovered (1622). With one seed per arm, this run alone would have
+  read "gamma 0.995 is bad". Keep the best checkpoint by eval, not the
+  last one.
+- Seed spread at a fixed step is large (1607-2030 at 10M, 299-3296 at
+  17.5M), larger than most differences the single-seed DOSBox ablations
+  in Lessons 30-48 reported. Those verdicts need replicating at several
+  seeds, which the native env now makes affordable.
+
 ## Lessons ported from ../snake (2026-08-31)
 
 The snake project ran the same recipe on a much cheaper simulator and

@@ -36,7 +36,7 @@ endif
 # plenty fast for DOS-era games.
 CXX_FOR_CORE := c++ -DDISABLE_DYNAREC=1
 
-.PHONY: all core ext clean clean-core clean-ext debug relwithdebinfo release help
+.PHONY: native all core ext clean clean-core clean-ext debug relwithdebinfo release help
 
 all: core ext
 	@echo ">>> done (BUILD=$(MODE))"
@@ -74,6 +74,13 @@ clean-core:
 
 clean-ext:
 	rm -rf build/ _libretro*.so digger_rl.egg-info/ *.egg-info/
+
+# Headless native game (Digger Remastered C sources, no emulator):
+# native/libdigger_core.dylib + native/libdigger_vec.dylib for
+# digger_native.py. DIGGER_SRC defaults to the vendor/digger submodule
+# (git submodule update --init digger-rl/vendor/digger).
+native:
+	$(MAKE) -C native
 
 help:
 	@echo "Targets:"

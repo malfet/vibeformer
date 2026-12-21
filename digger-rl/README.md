@@ -399,6 +399,33 @@ trainer (`tools/policies.py` tells them apart by their config).
 | `tools/make_report_figs.py` | Regenerates `docs/*.png`. |
 | `interaction-log.txt` | Every prompt, in order. |
 
+## Native env (no emulator)
+
+`make native` builds the game itself from the Digger Remastered C
+sources (`DIGGER_SRC`, default the `vendor/digger` submodule, pinned to upstream e85cab1 and built unmodified; `git submodule update --init vendor/digger`) into
+`native/libdigger_core.dylib` with a headless platform layer, plus
+`native/libdigger_vec.dylib`, which steps many games on a thread pool.
+It is ~400x faster than DOSBox as an environment (113k agent steps/s on
+10 threads with observations) and has exact 19 us snapshots
+([Lesson 49](HISTORY.md)).
+
+```bash
+make native
+python digger_native.py                        # throughput benchmark
+python tools/native_teacher.py --games 100     # SmartHeuristic on native state
+python train_native.py --run-name long1 --down 4 --num-envs 64 --num-steps 128 \
+    --epochs 4 --minibatch 256 --total-steps 100000000
+python train_native.py eval data/checkpoints/native_long1.pt --games 100
+```
+
+| File | Purpose |
+|---|---|
+| `native/core.c` | One game per loaded library copy: `game()` on a coroutine, one game tick per `dg_tick(keys)`, `dg_info`, `dg_state` (symbolic), `dg_save` / `dg_load`. |
+| `native/platform.c` | Headless video (640x400 indexed), held keys, no sound / recording, the heap arena. |
+| `native/vec.c` | N copies on a thread pool: frame skip and stack, palette-gray or RGB downsampling, death onset, episodic life, auto-reset, random level starts. |
+| `digger_native.py` | `NativeVecEnv` (training) and `NativeGame` (one game from Python: `state()` gives the teacher's `GameState`, `save()` / `load()`). |
+| `train_native.py` | PPO on `NativeVecEnv`; `--obs px128` reproduces `train_pixel.py`'s 128x128 RGB input. |
+
 ## Build
 
 `make` builds the DOSBox Pure core (`vendor/dosbox-pure`) and the

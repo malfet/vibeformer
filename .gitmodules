@@ -1,3 +1,6 @@
 [submodule "digger-rl/vendor/dosbox-pure"]
 	path = digger-rl/vendor/dosbox-pure
 	url = https://github.com/schellingb/dosbox-pure.git
+[submodule "digger-rl/vendor/digger"]
+	path = digger-rl/vendor/digger
+	url = https://github.com/sobomax/digger
