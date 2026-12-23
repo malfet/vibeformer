@@ -62,6 +62,119 @@ static void co_main(void)
 
 static int inited;
 
+/* ------------------------------------------------------------ DRF playback
+ * A Digger Remastered recording (.drf): a header (version, mode, bonus
+ * score, the 8 level maps), then per life the randv it started with and
+ * run-length coded per-tick directions (s r u l d, upper case = fire).
+ * As record.c's openplay/playgetdir/playgetrand, from a memory buffer. */
+
+bool playing = false, kludge = false;
+static char *pl_buf, *pl_p;
+static int pl_left;
+static char pl_d;
+static int pl_last = -2;            /* last replayed: dir | 0x100 if fire */
+static int8_t def_leveldat[8][MHEIGHT][MWIDTH + 1];
+static uint16_t def_bonusscore;
+
+static void pl_makedir(int16_t *dir, bool *fire, char d)
+{
+  *fire = d >= 'A' && d <= 'Z';
+  if (*fire)
+    d -= 'A' - 'a';
+  switch (d) {
+    case 's': *dir = DIR_NONE; break;
+    case 'r': *dir = DIR_RIGHT; break;
+    case 'u': *dir = DIR_UP; break;
+    case 'l': *dir = DIR_LEFT; break;
+    case 'd': *dir = DIR_DOWN; break;
+  }
+  pl_last = (*dir & 0xff) | (*fire ? 0x100 : 0);
+}
+
+static int pl_keys;                 /* 1: input from keys, recording only
+                                       supplies randv (alignment check) */
+
+void playgetdir(int16_t *dir, bool *fire)
+{
+  if (pl_keys) {
+    int16_t d0 = *dir;
+    bool f0 = *fire;
+    pl_keys = 0;
+    playgetdir(dir, fire);
+    pl_keys = 1;
+    *dir = d0;
+    *fire = f0;
+    return;
+  }
+  if (pl_left > 0) {
+    pl_makedir(dir, fire, pl_d);
+    pl_left--;
+    return;
+  }
+  if (*pl_p == 'E' || *pl_p == 'e' || *pl_p == 0) {
+    escape = true;
+    return;
+  }
+  pl_d = *(pl_p++);
+  while (*pl_p >= '0' && *pl_p <= '9')
+    pl_left = pl_left * 10 + (*(pl_p++) - '0');
+  pl_makedir(dir, fire, pl_d);
+  if (pl_left > 0)
+    pl_left--;
+}
+
+void playskipeol(void) { pl_p += 3; }
+
+uint32_t playgetrand(void)
+{
+  uint32_t r = 0;
+  int i;
+  char c;
+  if (*pl_p == '*')
+    pl_p += 4;
+  for (i = 0; i < 8; i++) {
+    c = *(pl_p++);
+    if (c >= '0' && c <= '9') r |= (uint32_t)(c - '0') << ((7 - i) << 2);
+    if (c >= 'A' && c <= 'F') r |= (uint32_t)(c - 'A' + 10) << ((7 - i) << 2);
+    if (c >= 'a' && c <= 'f') r |= (uint32_t)(c - 'a' + 10) << ((7 - i) << 2);
+  }
+  return r;
+}
+
+/* Input the recording will supply at its next read, as dg_play_last
+ * codes it; -2 at the end or where the next item is not an input. */
+int dg_play_peek(void)
+{
+  int16_t dir = DIR_NONE;
+  bool fire;
+  char c = pl_left > 0 ? pl_d : *pl_p;
+  if (!strchr("srulSRULdD", c) || c == 0)
+    return -2;
+  int keep = pl_last;
+  pl_makedir(&dir, &fire, c);
+  int v = pl_last;
+  pl_last = keep;
+  return v;
+}
+
+void dg_play_keys(int on) { pl_keys = on; }
+
+/* Last direction the recording supplied: DIR_* (-1 none) in the low byte
+ * (as int8), 0x100 if fire; -2 before any. */
+int dg_play_last(void) { return pl_last; }
+
+static const char *pl_line(const char *p, const char *end, char *buf, int n)
+{
+  int i = 0;
+  while (p < end && *p != '\n') {
+    if (*p != '\r' && i < n - 1)
+      buf[i++] = *p;
+    p++;
+  }
+  buf[i] = 0;
+  return p < end ? p + 1 : p;
+}
+
 static void global_init(void)
 {
   dgstate.ftime = 80000;
@@ -74,18 +187,13 @@ static void global_init(void)
   dgstate.startlev = 1;
   dgstate.levfflag = false;
   maininit();
+  memcpy(def_leveldat, dgstate.leveldat, sizeof(def_leveldat));
+  def_bonusscore = bonusscore;
   inited = 1;
 }
 
-/* Start a new game. rng: 0 = original (randv = 0 at every life start, so a
- * fixed action sequence replays exactly), otherwise seed for per-life randv. */
-int dg_reset(int startlev, uint32_t seed, int rng)
+static void start_game(void)
 {
-  if (!inited)
-    global_init();
-  dgstate.startlev = startlev < 1 ? 1 : startlev;
-  rng_mode = rng;
-  life_seed = seed * 2654435761u + 1;
   escape = false;
   hl_keys = 0;
   ticks = 0;
@@ -98,6 +206,67 @@ int dg_reset(int startlev, uint32_t seed, int rng)
   co_running = 1;
   /* Run to the first gameplay tick. */
   swapcontext(&host_ctx, &game_ctx);
+}
+
+/* Replay a single-player .drf held in memory. Returns 0, or -1 if the
+ * file is not one (multi-digger, two players and gauntlet are refused).
+ * Then dg_tick (keys ignored) steps it; dg_play_last gives each tick's
+ * recorded input. The game ends when the recording does. */
+int dg_play(const char *data, int len)
+{
+  const char *p = data, *end = data + len;
+  char buf[96];
+  int n, y, x, i;
+  if (!inited)
+    global_init();
+  p = pl_line(p, end, buf, sizeof buf);
+  if (strncmp(buf, "DRF", 3))
+    return -1;
+  p = pl_line(p, end, buf, sizeof buf);
+  kludge = strlen(buf) > 7 && atol(buf + 7) <= 19981125l;
+  p = pl_line(p, end, buf, sizeof buf);
+  if (buf[0] != '1')
+    return -1;
+  dgstate.startlev = buf[1] == 'I' ? atoi(buf + 2) : 1;
+  p = pl_line(p, end, buf, sizeof buf);
+  bonusscore = atoi(buf);
+  for (n = 0; n < 8; n++)
+    for (y = 0; y < MHEIGHT; y++) {
+      memset(buf, ' ', 15);
+      p = pl_line(p, end, buf, sizeof buf);
+      for (x = 0; x < MWIDTH; x++)
+        dgstate.leveldat[n][y][x] = buf[x] ? buf[x] : ' ';
+    }
+  free(pl_buf);
+  pl_buf = malloc(end - p + 1);
+  for (i = 0; p < end; p++)
+    if (*p >= ' ')
+      pl_buf[i++] = *p;
+  pl_buf[i] = 0;
+  pl_p = pl_buf;
+  pl_left = 0;
+  pl_last = -2;
+  playing = true;
+  rng_mode = 0;
+  start_game();
+  return 0;
+}
+
+/* Start a new game. rng: 0 = original (randv = 0 at every life start, so a
+ * fixed action sequence replays exactly), otherwise seed for per-life randv. */
+int dg_reset(int startlev, uint32_t seed, int rng)
+{
+  if (!inited)
+    global_init();
+  dgstate.startlev = startlev < 1 ? 1 : startlev;
+  rng_mode = rng;
+  life_seed = seed * 2654435761u + 1;
+  if (playing) {               /* back from a replay: default levels */
+    playing = kludge = false;
+    memcpy(dgstate.leveldat, def_leveldat, sizeof(def_leveldat));
+    bonusscore = def_bonusscore;
+  }
+  start_game();
   return 0;
 }
 

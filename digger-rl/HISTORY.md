@@ -1835,6 +1835,52 @@ Evals are full games from level 1, 64 games, the last 100:
   greedy score, says this network cannot represent `scratch_f8`'s
   policy anyway; width 2 could (83%).
 
+### 52. Expert recordings replay exactly, but cloning them wrecks the policy (2026-12-22)
+
+**The recordings.** Digger Remastered's .drf files store, per life, the
+randv it started with and run-length coded per-tick input. The native
+core now replays them (`dg_play`, record.c's playback from a memory
+buffer; `NativeGame.play` / `play_last`). `tools/drf_replay.py` replays
+upstream's `tests/data`: all 22 single-player files end on exactly the
+expected score and level (0 to 3,333,300, level 353). digger.org's hall
+of fame (`fame.html`, `digextra.zip`) has the same files (CRLF line
+endings) plus `b1551225.drf` (1,551,225, level 161), which also replays
+exactly (kept in `data/drf/`, not in git). 22 single-player games, 17
+above 1M points, 4.0M alive ticks. Recorded input: no key 33%, up /
+right / left / down 18 / 17 / 16 / 14%, fire 1.6% (with a direction
+0.5%, mapped to FIRE). Replaying through the keyboard path instead
+(`dg_play_keys`, the recording supplying only randv) reproduces the
+small games exactly (3100, 9150, 27700, 92000 over 9 levels), so the
+per-tick labels are aligned with the frames.
+
+**Cloning** (`tools/expert_bc.py`, `logs/run_bc1.sh`): 64 replays in
+lockstep through random files, the student's input of each alive tick
+labelled with the recorded input, a 300k shuffle buffer, cross-entropy,
+k1859075 held out. Started from Lesson 50's NatureCNN student of
+`scratch_f8`, 20M samples drawn from 5M states (~1.2 passes):
+
+| policy | sampled | greedy | life |
+|---|---:|---:|---:|
+| NatureCNN student of `scratch_f8` (start) | 4719 +- 154 | 6210 +- 145 | 280 |
+| after expert BC | 336 +- 28 | 642 +- 27 | 134 |
+
+- Buffer accuracy reached 93%, held-out accuracy swung between 5% and
+  88% on small windows: the replays are deterministic, every pass sees
+  the same states, and it memorised them.
+- On level-1 states of all files the cloned net matches the experts on
+  55% of ticks, the `scratch_f8` student on 26%. The two play unlike
+  each other: the student never stands still (0.1% NOOP), the experts
+  do on 18% of level-1 ticks. Per-tick expert labels look mostly
+  unpredictable from the screen: input between grid cells has no
+  effect in Digger until the digger reaches the next cell, so most
+  ticks' labels are free choices, which a cloner learns as noise.
+- 99% of the expert ticks are past level 1 (faster monsters, the 8
+  maps repeating), while evaluation starts at level 1.
+- Usable next: expert trajectories as start states (no imitation; a
+  replay inside each training env up to a chosen tick, then hand over),
+  or cloning only the ticks where input acts (grid-aligned), or as a
+  small auxiliary loss during PPO rather than an initialisation.
+
 ## Lessons ported from ../snake (2026-08-31)
 
 The snake project ran the same recipe on a much cheaper simulator and

@@ -529,3 +529,7 @@ Can you try prototyping the 1, but using sobomax digger sources to build headles
 Can you turn native into a submodule  or a script that checks out repo + patch. Then commit. But have you find an approach that would have beat scratch_f8?
 Sure
 Yes, start the training, but also update torch version in venv to 2.16. Also, can you think of some sort of transfer learning scripts when one tries to teach behaviors from scratch_f8 to other network architectures? To see if they are capable of mimicking/memorizing
+I want to try to slightly different approaches instead:
+
+* Digger.org should have an expert playtrough that based on sobomax and can reach up to million points or something. Wonder if you can first validate they can be downloaded and used and then use them to PPO based on scratch_f8 or something
+* There were a research paper from Microsoft, when they reached a much higher score on game like Pacman when they trained model with different heads (I.e. dot collection head vs say enemy avoiding head) and then trained a small discriminator on top of those. Do you think it makes sense to try such network for digger ?

@@ -385,16 +385,14 @@ void s1timer2(uint16_t t2v, bool mode) {}
 
 /* ------------------------------------------------------------ recording */
 
-bool playing = false, savedrf = false, gotname = false, gotgame = false,
-     drfvalid = true, kludge = false;
+bool savedrf = false, gotname = false, gotgame = false,
+     drfvalid = true;
 void openplay(char *name) {}
 void recstart(void) {}
-void playgetdir(int16_t *dir, bool *fire) {}
+/* playgetdir / playskipeol / playgetrand: DRF playback, in core.c */
 void recputdir(int16_t dir, bool fire) {}
 void recinit(void) {}
 void recsavedrf(void) {}
-void playskipeol(void) {}
-uint32_t playgetrand(void) { return 0; }
 void recputinit(char *init) {}
 void recputeol(void) {}
 void recputeog(void) {}

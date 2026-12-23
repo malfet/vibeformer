@@ -169,6 +169,7 @@ class NativeGame:
         self._l.dg_save.argtypes = [ctypes.c_void_p]
         self._l.dg_load.argtypes = [ctypes.c_void_p]
         self._l.dg_snapshot_size.restype = ctypes.c_size_t
+        self._l.dg_play.argtypes = [ctypes.c_char_p, ctypes.c_int]
         self._info = np.zeros(self._l.dg_info_len(), np.int32)
         self._state = np.zeros(self._l.dg_state_len(), np.int32)
         self.snapshot_size = int(self._l.dg_snapshot_size())
@@ -192,6 +193,23 @@ class NativeGame:
 
     def tick(self, action: int) -> None:
         self._l.dg_tick(_KEYS[action])
+
+    def play(self, drf: bytes) -> None:
+        """Start replaying a single-player .drf recording (raises ValueError
+        for other modes); tick() then steps it, ignoring its action, and
+        play_last() gives the input the recording supplied."""
+        self._drf = drf                 # the core reads it during dg_play
+        if self._l.dg_play(drf, len(drf)) != 0:
+            raise ValueError("not a single-player DRF")
+
+    def play_last(self) -> tuple[int, bool] | None:
+        """(direction, fire) the recording supplied at the last tick it was
+        read: direction is None or one of "right", "up", "left", "down"."""
+        v = self._l.dg_play_last()
+        if v == -2:
+            return None
+        d = (v & 0xff) - 256 if (v & 0xff) > 127 else v & 0xff
+        return {-1: None, 0: "right", 2: "up", 4: "left", 6: "down"}[d], bool(v & 0x100)
 
     def info(self) -> dict:
         self._l.dg_info(self._info.ctypes.data)
