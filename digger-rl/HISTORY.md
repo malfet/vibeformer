@@ -1881,6 +1881,71 @@ k1859075 held out. Started from Lesson 50's NatureCNN student of
   or cloning only the ticks where input acts (grid-aligned), or as a
   small auxiliary loss during PPO rather than an initialisation.
 
+### 53. Per-source value heads (HRA) beat one critic; GRPO from expert states only removes sampling slips (2026-12-23)
+
+**Reward by source.** `native/scores_acc.c` compiles the game's scores.c
+with each scoring call (emerald 25, octave 250, gold 500, kill 250,
+bonus-mode eat 200 x n, cherry 1000) also counted per source, without
+patching upstream; `NativeVecEnv.step` returns `info["src"]`, points per
+step by source. They sum to the reward on every step (5000 random steps x
+64 envs), and the 22 recordings still replay exactly.
+
+**HRA** (van Seijen et al. 2017, Ms. Pac-Man): `train_native.py --heads
+hra` gives the critic one linear head per source group (emerald + octave,
+gold, monster = kill + eat + cherry), each with its own GAE; the policy's
+advantage is their sum (HRA's fixed-sum aggregator). `--death-head D` adds
+a head for -D per death with its own gamma (`--death-gamma`).
+`logs/run_native_hra1.sh`: `scale1`'s exact config (impala_s2, 80x50 gray
+x 4, 8 envs x 128, gamma 0.99), 20M steps, 4 runs sharing the machine.
+Final evals on 100 games (`train_native.py eval`, as `scale1`'s):
+
+| run | 5M | 10M | 15M | 17.5M | final sampled | final greedy | life | L1 clean (s / g) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `scale1` gamma 0.99 seed 1 (one critic) | 1574 | 1500 | 2568 | 3077 | 3495 +- 73 | - | 361 | 17 / - |
+| `scale1` gamma 0.99 seed 2 | 2022 | 1668 | 1755 | 2857 | 3367 +- 56 | - | | 1 / - |
+| hra seed 1 | 1645 | 2178 | 2839 | 3818 | **4393 +- 118** | 4599 | 431 / 442 | 29 / 49 |
+| hra seed 2 | 1918 | 2174 | 2055 | 2620 | 2832 +- 64 | 2982 | 278 / 293 | 0 / 0 |
+| hra + death head (-5, gamma 0.995) seed 1 | 927 | 1723 | 3209 | 3500 | 4353 +- 175 | 4456 | 448 / 458 | 10 / 9 |
+| hra + death head seed 2 | 1503 | 2413 | 3134 | 3592 | 4365 +- 112 | 4529 | 457 / 472 | 17 / 15 |
+
+- **Splitting the critic helps**: 3 of 4 HRA runs end at ~4,400, 25%
+  above the best single-critic seed of any native config at 20M
+  (`scale1`, Lesson 49), with lives ~450 ticks against ~360. hra seed 1
+  clears level 1 without a death in 49/100 greedy games, the most of any
+  native-trained policy. Seed 2 stayed on the farming plateau, as half
+  of `scale1`'s seeds did until 15M; seed variance is still large.
+- **The death head lags early, then catches up**: ~half the score at 5M
+  (as gamma 0.995 did in Lesson 33), equal at 20M, both seeds out of
+  the plateau, the longest lives (448-457). Unlike Lesson 36's death
+  penalty, its value is learned from the start in its own head, so it
+  never wrecks the policy.
+- Still below `scratch_f8` natively (6311 / 7023), which had 5M DOSBox
+  steps plus 40M of level-start fine-tuning and the pool8 network.
+
+**GRPO on scratch_f8 from expert start states** (`tools/grpo_native.py`):
+P slots, each of G=8 native copies replaying the same hall-of-fame
+recording in lockstep (deterministic, so the copies are identical); each
+iteration a slot advances its recording 150-600 ticks (levels 1-10,
+standard-rule recordings only, `play_flags() == 0`; k1859075 held out),
+snapshots, hands over (`dg_play_stop`), plays G sampled rollouts, then
+restores and the recording carries on. grpoLt2's reward (0.02 x points,
+death 10 + 15 x share of the horizon not lived, survivors bootstrapped
+with the PPO critic), clipped loss + 0.1 k3 KL to the start. 200 fresh
+games (seed 7) per row:
+
+| run | sampled | greedy | life (s / g) |
+|---|---:|---:|---:|
+| `scratch_f8` | 6269 +- 121 | 7141 +- 98 | 329 / 354 |
+| `xg1`: 8 slots, H=128, 300 iters (1.5 h) | **6610 +- 116** | 7068 +- 98 | 345 / 361 |
+| `xg2`: 6 slots, H=256, 200 iters | 6300 +- 125 | - | 332 / - |
+
+- Same as Lesson 30: GRPO fixes sampling slips (+340 sampled, ~2 SE)
+  and leaves greedy play where it was. On the 64 games watched during
+  training xg1 read 6959 vs 6138; the fresh games halve that.
+- Expert states are hard for the policy: 30-55% of 128-step rollouts
+  die, so every group carries signal,
+  but doubling the horizon to 256 did not help.
+
 ## Lessons ported from ../snake (2026-08-31)
 
 The snake project ran the same recipe on a much cheaper simulator and

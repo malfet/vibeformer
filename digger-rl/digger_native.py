@@ -33,7 +33,9 @@ VEC = NATIVE / "libdigger_vec.dylib"
 # vec.c output columns
 O_DONE, O_GAMEOVER, O_DEATH, O_SCORE, O_LIVES, O_LEVEL, O_EP_TICKS, \
     O_GAME_TICKS, O_LEVEL_UP, O_DIGX, O_DIGY, O_LIFE_TICKS = range(12)
-O_N = 12
+O_SRC = slice(12, 18)   # points this step by source, SOURCES order
+O_N = 18
+SOURCES = ("emerald", "octave", "gold", "kill", "eatm", "cherry")
 
 _copies_dir: Path | None = None
 _copies: list[str] = []
@@ -125,6 +127,7 @@ class NativeVecEnv:
             "ep_ticks": o[:, O_EP_TICKS].copy(),
             "level_up": o[:, O_LEVEL_UP].astype(bool),
             "life_ticks": o[:, O_LIFE_TICKS].copy(),
+            "src": o[:, O_SRC].copy(),
         }
         return (self._obs.copy(), self._rew.copy(),
                 o[:, O_DONE].astype(bool), info)
@@ -143,7 +146,8 @@ class NativeVecEnv:
 
 _KEYS = (0, 0x08, 0x04, 0x01, 0x02, 0x10)  # NOOP LEFT RIGHT UP DOWN FIRE
 _INFO = ("score lives level levdone alive deathstage x y h v emeralds ticks "
-         "running palette inten dead bonusmode recharge").split()
+         "running palette inten dead bonusmode recharge").split() + \
+    [f"src_{s}" for s in SOURCES]
 
 
 class NativeGame:
@@ -170,6 +174,7 @@ class NativeGame:
         self._l.dg_load.argtypes = [ctypes.c_void_p]
         self._l.dg_snapshot_size.restype = ctypes.c_size_t
         self._l.dg_play.argtypes = [ctypes.c_char_p, ctypes.c_int]
+        self._l.dg_play_stop.argtypes = [ctypes.c_uint32]
         self._info = np.zeros(self._l.dg_info_len(), np.int32)
         self._state = np.zeros(self._l.dg_state_len(), np.int32)
         self.snapshot_size = int(self._l.dg_snapshot_size())
@@ -201,6 +206,17 @@ class NativeGame:
         self._drf = drf                 # the core reads it during dg_play
         if self._l.dg_play(drf, len(drf)) != 0:
             raise ValueError("not a single-player DRF")
+
+    def play_flags(self) -> int:
+        """For the recording being played: bit 1 pre-1998 monster bug
+        (kludge), bit 2 non-standard level maps or bonus score."""
+        return int(self._l.dg_play_flags())
+
+    def play_stop(self, seed: int = 0) -> None:
+        """Hand the replayed game to tick()'s actions from the next tick
+        (dg_save/dg_load keep the playback state, so a snapshot taken
+        before this resumes the recording)."""
+        self._l.dg_play_stop(seed & 0xffffffff)
 
     def play_last(self) -> tuple[int, bool] | None:
         """(direction, fire) the recording supplied at the last tick it was

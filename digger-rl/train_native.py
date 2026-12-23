@@ -10,6 +10,14 @@ game screen box-downsampled 2x), and small encoders.
 
 One step is one game tick (~15 Hz); reward is 0.02 x score (emerald 0.5);
 an episode is one life (death onset ends it; the death sequence is skipped).
+
+--heads hra splits the critic by reward source, as the Hybrid Reward
+Architecture (van Seijen et al. 2017) does for Ms. Pac-Man: one value head
+each for emerald (+ octave bonus), gold and monster (kills, bonus-mode eats,
+the cherry) points, from the game's own scoring calls (native/scores_acc.c),
+plus with --death-head D a head for -D at each death. Each head has its own
+gamma (--head-gammas, death --death-gamma) and its own GAE; the policy's
+advantage is their sum, as HRA's aggregator is a fixed sum.
 """
 
 from __future__ import annotations
@@ -28,6 +36,27 @@ import torch.nn.functional as F
 from torch.distributions import Categorical, Distribution
 
 from digger_native import NativeVecEnv
+
+# --heads hra: value heads by scoring source (digger_native.SOURCES columns)
+HRA_HEADS = (("emerald", (0, 1)), ("gold", (2,)), ("monster", (3, 4, 5)))
+
+
+def head_names(cfg) -> list[str]:
+    names = [h for h, _ in HRA_HEADS] if cfg.heads == "hra" else ["score"]
+    if cfg.heads == "hra" and cfg.death_head:
+        names.append("death")
+    return names
+
+
+def head_gammas(cfg) -> np.ndarray:
+    names = head_names(cfg)
+    g = [float(x) for x in cfg.head_gammas.split(",") if x.strip()]
+    if not g:
+        g = [cfg.gamma]
+    out = [g[i] if i < len(g) else g[-1] for i in range(len(names))]
+    if names[-1] == "death":
+        out[-1] = cfg.death_gamma
+    return np.array(out, np.float32)
 
 Distribution.set_default_validate_args(False)
 
@@ -90,20 +119,37 @@ def encoder(arch: str, in_ch: int, hw: tuple[int, int], width: int = 1,
 
 
 class Agent(nn.Module):
+    """n_values > 1: one value per head, (N, n_values); head_hidden > 0
+    gives each head its own hidden layer (HRA's per-head networks, here on
+    a shared encoder)."""
+
     def __init__(self, in_ch: int, hw: tuple[int, int], arch: str,
-                 width: int = 1, n_actions: int = 6):
+                 width: int = 1, n_actions: int = 6, n_values: int = 1,
+                 head_hidden: int = 0):
         super().__init__()
         self.encoder = encoder(arch, in_ch, hw, width)
         self.actor = nn.Linear(256, n_actions)
-        self.critic = nn.Linear(256, 1)
+        self.n_values, self.head_hidden = n_values, head_hidden
         nn.init.orthogonal_(self.actor.weight, 0.01)
         nn.init.zeros_(self.actor.bias)
+        if head_hidden:
+            self.hid = nn.Conv1d(256 * n_values, head_hidden * n_values, 1,
+                                 groups=n_values)
+            self.critic = nn.Conv1d(head_hidden * n_values, n_values, 1,
+                                    groups=n_values)
+        else:
+            self.critic = nn.Linear(256, n_values)
         nn.init.orthogonal_(self.critic.weight, 1.0)
         nn.init.zeros_(self.critic.bias)
 
     def forward(self, x_u8: torch.Tensor):
         z = self.encoder(x_u8.float() * (1.0 / 255.0))
-        return self.actor(z), self.critic(z).squeeze(-1)
+        if self.head_hidden:
+            h = F.relu(self.hid(z.repeat(1, self.n_values)[..., None]))
+            v = self.critic(h)[..., 0]
+        else:
+            v = self.critic(z)
+        return self.actor(z), (v.squeeze(-1) if self.n_values == 1 else v)
 
 
 # ----------------------------------------------------------------- config
@@ -138,6 +184,11 @@ class Config:
     amp: bool = True              # bf16 autocast in the update
     reward_scale: float = 0.02
     death_penalty: float = 0.0    # in reward units, at death onset
+    heads: str = ""               # "hra": value heads by reward source
+    head_gammas: str = ""         # per score head (last repeats); default gamma
+    death_head: float = 0.0       # with hra: a death head, -this per death
+    death_gamma: float = 0.995
+    head_hidden: int = 0          # per-head hidden layer width (0: linear)
     max_level: int = 10
     start_prob: float = 0.0       # P(game starts at a random level 2..max_level)
     max_ep_ticks: int = 20000
@@ -293,7 +344,11 @@ def train(cfg: Config) -> None:
                        seed=cfg.seed, **pipe.env_kwargs(cfg))
     obs_shape = pipe.shape(env.obs_shape)
     in_ch, H, W = obs_shape
-    agent = Agent(in_ch, (H, W), cfg.arch, cfg.width).to(dev)
+    names = head_names(cfg)
+    K = len(names)
+    gam = head_gammas(cfg)
+    agent = Agent(in_ch, (H, W), cfg.arch, cfg.width, n_values=K,
+                  head_hidden=cfg.head_hidden).to(dev)
     start_step = 0
     if cfg.load:
         ck = torch.load(cfg.load, map_location=dev)
@@ -301,15 +356,16 @@ def train(cfg: Config) -> None:
         print(f"loaded {cfg.load} (step {ck.get('step', 0)})")
     nparams = sum(p.numel() for p in agent.parameters())
     print(f"run {name}: obs {obs_shape}, {cfg.arch} {nparams / 1e3:.0f}k "
-          f"params, {cfg.num_envs} envs x {cfg.num_steps} steps, {dev}")
+          f"params, {cfg.num_envs} envs x {cfg.num_steps} steps, {dev}, "
+          f"heads {dict(zip(names, gam.tolist()))}")
     opt = torch.optim.Adam(agent.parameters(), lr=cfg.lr, eps=1e-5)
 
     N, T = cfg.num_envs, cfg.num_steps
     obs_buf = torch.zeros((T, N, in_ch, H, W), dtype=torch.uint8, device=dev)
     act_buf = torch.zeros((T, N), dtype=torch.long, device=dev)
     logp_buf = torch.zeros((T, N), device=dev)
-    val_buf = torch.zeros((T, N), device=dev)
-    rew_buf = np.zeros((T, N), np.float32)
+    val_buf = torch.zeros((T, N, K), device=dev)
+    rew_buf = np.zeros((T, N, K), np.float32)
     done_buf = np.zeros((T, N), np.float32)
 
     obs = pipe.reset(env.reset())
@@ -345,12 +401,19 @@ def train(cfg: Config) -> None:
                 obs_buf[t] = obs
                 act_buf[t] = a
                 logp_buf[t] = dist.log_prob(a)
-                val_buf[t] = v
+                val_buf[t] = v.view(N, K)
                 o, r, d, info = env.step(a.cpu().numpy())
-                rr = r * cfg.reward_scale
-                if cfg.death_penalty:
-                    rr = rr - cfg.death_penalty * info["death"]
-                rew_buf[t] = rr
+                if cfg.heads == "hra":
+                    for k, (_, cols) in enumerate(HRA_HEADS):
+                        rew_buf[t, :, k] = info["src"][:, list(cols)].sum(1) \
+                            * cfg.reward_scale
+                    if cfg.death_head:
+                        rew_buf[t, :, -1] = -cfg.death_head * info["death"]
+                else:
+                    rr = r * cfg.reward_scale
+                    if cfg.death_penalty:
+                        rr = rr - cfg.death_penalty * info["death"]
+                    rew_buf[t, :, 0] = rr
                 done_buf[t] = d
                 ep_ret += r
                 for i in np.nonzero(d)[0]:
@@ -361,26 +424,27 @@ def train(cfg: Config) -> None:
                         game_scores.append(info["score"][i])
                         game_levels.append(info["level"][i])
                 obs = pipe.step(o, d)
-            next_v = agent(obs)[1].cpu().numpy()
+            next_v = agent(obs)[1].view(N, K).cpu().numpy()
         t_roll = time.time() - t0
 
         # GAE (done[t] = episode ended after step t)
         vals = val_buf.cpu().numpy()
-        adv = np.zeros((T, N), np.float32)
-        last = np.zeros(N, np.float32)
+        # per head, each with its own gamma; the policy uses their sum
+        adv = np.zeros((T, N, K), np.float32)
+        last = np.zeros((N, K), np.float32)
         for t in reversed(range(T)):
             nv = next_v if t == T - 1 else vals[t + 1]
-            nonterm = 1.0 - done_buf[t]
-            delta = rew_buf[t] + cfg.gamma * nv * nonterm - vals[t]
-            last = delta + cfg.gamma * cfg.gae_lambda * nonterm * last
+            nonterm = (1.0 - done_buf[t])[:, None]
+            delta = rew_buf[t] + gam * nv * nonterm - vals[t]
+            last = delta + gam * cfg.gae_lambda * nonterm * last
             adv[t] = last
         ret = adv + vals
-        b_adv = torch.from_numpy(adv).to(dev).flatten()
-        b_ret = torch.from_numpy(ret).to(dev).flatten()
+        b_adv = torch.from_numpy(adv.sum(-1)).to(dev).flatten()
+        b_ret = torch.from_numpy(ret).to(dev).flatten(0, 1)
         b_obs = obs_buf.flatten(0, 1)
         b_act = act_buf.flatten()
         b_logp = logp_buf.flatten()
-        b_val = val_buf.flatten()
+        b_val = val_buf.flatten(0, 1)
 
         agent.train()
         t1 = time.time()
@@ -392,7 +456,7 @@ def train(cfg: Config) -> None:
                 with torch.autocast(dev.type, torch.bfloat16,
                                     enabled=cfg.amp):
                     logits, v = agent(b_obs[mb])
-                logits, v = logits.float(), v.float()
+                logits, v = logits.float(), v.float().view(-1, K)
                 dist = Categorical(logits=logits)
                 logp = dist.log_prob(b_act[mb])
                 ratio = (logp - b_logp[mb]).exp()
@@ -405,9 +469,11 @@ def train(cfg: Config) -> None:
                     v_clip = b_val[mb] + (v - b_val[mb]).clamp(-cfg.clip,
                                                                cfg.clip)
                     vl = 0.5 * torch.max((v - b_ret[mb]) ** 2,
-                                         (v_clip - b_ret[mb]) ** 2).mean()
+                                         (v_clip - b_ret[mb]) ** 2
+                                         ).mean(0).sum()
                 else:
-                    vl = 0.5 * ((v - b_ret[mb]) ** 2).mean()
+                    vl_h = 0.5 * ((v - b_ret[mb]) ** 2).mean(0)
+                    vl = vl_h.sum()
                 ent = dist.entropy().mean()
                 loss = pg + cfg.vf_coef * vl - ent_coef * ent
                 opt.zero_grad(set_to_none=True)
@@ -467,7 +533,9 @@ def eval_main(argv: list[str]) -> None:
     cfg = Config(**{k: v for k, v in ck["cfg"].items()
                     if k in Config.__dataclass_fields__})
     in_ch, H, W = ck["obs_shape"]
-    agent = Agent(in_ch, (H, W), cfg.arch, cfg.width).to(device())
+    agent = Agent(in_ch, (H, W), cfg.arch, cfg.width,
+                  n_values=len(head_names(cfg)),
+                  head_hidden=cfg.head_hidden).to(device())
     agent.load_state_dict(ck["model"])
     agent.eval()
     for greedy in (False, True):

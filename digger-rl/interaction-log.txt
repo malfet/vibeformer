@@ -533,3 +533,5 @@ I want to try to slightly different approaches instead:
 
 * Digger.org should have an expert playtrough that based on sobomax and can reach up to million points or something. Wonder if you can first validate they can be downloaded and used and then use them to PPO based on scratch_f8 or something
 * There were a research paper from Microsoft, when they reached a much higher score on game like Pacman when they trained model with different heads (I.e. dot collection head vs say enemy avoiding head) and then trained a small discriminator on top of those. Do you think it makes sense to try such network for digger ?
+
+Let's do per-source value heads (the Microsoft research idea right?) And if GPU is not saturated, you can do expert-tuned GRPO or something on top of f8

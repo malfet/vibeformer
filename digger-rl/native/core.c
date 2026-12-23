@@ -252,6 +252,24 @@ int dg_play(const char *data, int len)
   return 0;
 }
 
+/* Bits: 1 the recording plays with the pre-1998 monster bug (kludge), 2 its
+ * level maps or bonus score differ from the game's own. */
+int dg_play_flags(void)
+{
+  return (kludge ? 1 : 0) |
+         (memcmp(dgstate.leveldat, def_leveldat, sizeof def_leveldat) ||
+          bonusscore != def_bonusscore ? 2 : 0);
+}
+
+/* Hand a replayed game over to live input: keys drive the digger from the
+ * next tick, and later lives get randv from `seed` as in dg_reset. */
+void dg_play_stop(uint32_t seed)
+{
+  playing = false;
+  rng_mode = 1;
+  life_seed = seed;
+}
+
 /* Start a new game. rng: 0 = original (randv = 0 at every life start, so a
  * fixed action sequence replays exactly), otherwise seed for per-life randv. */
 int dg_reset(int startlev, uint32_t seed, int rng)
@@ -284,7 +302,7 @@ const uint8_t *dg_screen(void) { return hl_screen; }
 enum {
   I_SCORE, I_LIVES, I_LEVEL, I_LEVDONE, I_ALIVE, I_DEATHSTAGE, I_X, I_Y,
   I_H, I_V, I_EMERALDS, I_TICKS, I_RUNNING, I_PALETTE, I_INTEN, I_DEAD,
-  I_BONUSMODE, I_RECHARGE, I_N
+  I_BONUSMODE, I_RECHARGE, I_SRC0, I_N = I_SRC0 + HL_NSRC
 };
 
 int dg_info_len(void) { return I_N; }
@@ -303,6 +321,7 @@ void dg_info(int32_t *out)
   out[I_PALETTE] = hl_palette;
   out[I_INTEN] = hl_intensity;
   out[I_BONUSMODE] = bonusmode;
+  memcpy(out + I_SRC0, hl_src, sizeof(hl_src));
 }
 
 /* Full symbolic state for the heuristic teacher (tools/game_state.py

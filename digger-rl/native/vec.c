@@ -25,7 +25,7 @@ typedef void (*info_fn)(int32_t *);
 enum {
   I_SCORE, I_LIVES, I_LEVEL, I_LEVDONE, I_ALIVE, I_DEATHSTAGE, I_X, I_Y,
   I_H, I_V, I_EMERALDS, I_TICKS, I_RUNNING, I_PALETTE, I_INTEN, I_DEAD,
-  I_BONUSMODE, I_RECHARGE, I_N
+  I_BONUSMODE, I_RECHARGE, I_SRC0, I_NSRC = 6, I_N = I_SRC0 + I_NSRC
 };
 
 /* Per-env outputs, int32 each (OUT_N per env). */
@@ -36,7 +36,8 @@ enum {
   O_SCORE,      /* game score after the step */
   O_LIVES, O_LEVEL, O_EP_TICKS, O_GAME_TICKS, O_LEVEL_UP, O_DIGX, O_DIGY,
   O_LIFE_TICKS, /* ticks alive in the current (or just ended) life */
-  O_N
+  O_SRC0,       /* points this step by source (headless.h HL_SRC_*), 6 */
+  O_N = O_SRC0 + 6
 };
 
 /* action index -> INPUT_CTRL_* bits, DiggerEnv's order:
@@ -191,13 +192,14 @@ static void step_env(struct vec *v, int i)
   struct env *e = &v->envs[i];
   int32_t *o = v->out + (size_t)i * O_N;
   uint8_t keys = ACTION_KEYS[v->actions[i] % 6];
-  int32_t score0, level0, t;
+  int32_t score0, level0, t, src0[I_NSRC];
   int death = 0, gameover = 0, done;
 
   memset(o, 0, O_N * sizeof(int32_t));
   e->info(e->inf);
   score0 = e->inf[I_SCORE];
   level0 = e->inf[I_LEVEL];
+  memcpy(src0, e->inf + I_SRC0, sizeof(src0));
   for (t = 0; t < v->skip; t++) {
     int was_alive = e->inf[I_ALIVE];
     e->tick(keys);
@@ -233,6 +235,8 @@ static void step_env(struct vec *v, int i)
   o[O_DIGX] = e->inf[I_X];
   o[O_DIGY] = e->inf[I_Y];
   o[O_LIFE_TICKS] = e->life_ticks;
+  for (t = 0; t < I_NSRC; t++)
+    o[O_SRC0 + t] = e->inf[I_SRC0 + t] - src0[t];
 
   if (gameover) {
     new_game(v, e);
