@@ -1881,7 +1881,7 @@ k1859075 held out. Started from Lesson 50's NatureCNN student of
   or cloning only the ticks where input acts (grid-aligned), or as a
   small auxiliary loss during PPO rather than an initialisation.
 
-### 53. Per-source value heads (HRA) beat one critic; GRPO from expert states only removes sampling slips (2026-12-23)
+### 53. Per-source value heads (HRA) beat one critic, a death head plus level starts gives the best native policy; GRPO from expert states only removes sampling slips (2026-12-23)
 
 **Reward by source.** `native/scores_acc.c` compiles the game's scores.c
 with each scoring call (emerald 25, octave 250, gold 500, kill 250,
@@ -1921,6 +1921,30 @@ Final evals on 100 games (`train_native.py eval`, as `scale1`'s):
   never wrecks the policy.
 - Still below `scratch_f8` natively (6311 / 7023), which had 5M DOSBox
   steps plus 40M of level-start fine-tuning and the pool8 network.
+
+**Then level starts** (`logs/run_native_hra1B.sh`: Lesson 51's phase B
+from each 20M checkpoint, same heads: 30% of games at a random level
+2-10, lr 1.5e-4, ent 0.003 -> 0.002, 10M steps). Final on 100 games:
+
+| run | 2.5M | 5M | 7.5M | final sampled | final greedy | life (s / g) | L1 clean (s / g) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| hra seed 1 | 1651 | 2421 | 3991 | 4518 +- 108 | 4640 | 419 / 417 | 31 / 24 |
+| hra seed 2 | 2271 | 2359 | 2316 | 2530 +- 49 | 2573 | 283 / 284 | 1 / 2 |
+| hra + death head seed 1 | 3126 | 3129 | 3901 | 5055 +- 195 | 4582 | 499 / 466 | 21 / 21 |
+| hra + death head seed 2 | 3561 | 4038 | 4422 | **5511 +- 160** | **5625** | **567 / 589** | 48 / 44 |
+| Lesson 51 phase B (one critic, 8 frames), best of 4 | | | | 4662 | 4618 | 413 | |
+| `scratch_f8` natively (Lesson 49) | | | | 6311 | 7023 | 334 / 363 | |
+
+- **Level starts pay off with the death head**: both death-head seeds
+  gain 700-1150 sampled; the two plain-HRA seeds gain ~100 or lose.
+  hrad seed 2 is the best native-trained policy so far (5511 / 5625),
+  the first above 5000.
+- **It plays differently from scratch_f8**: lives 567-589 ticks against
+  334-363, and 44-48/100 deathless level-1 clears against 2-4/200. It
+  scores less because it collects less per life (Lesson 35: scratch_f8
+  trades lives for gold and kills).
+- Every run dips at 2.5M as the new levels arrive (as in Lesson 35)
+  and recovers by the end.
 
 **GRPO on scratch_f8 from expert start states** (`tools/grpo_native.py`):
 P slots, each of G=8 native copies replaying the same hall-of-fame
